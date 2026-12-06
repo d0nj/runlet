@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: make package
+
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+      - run: terraform fmt -check -recursive infra/
+      - run: mkdir -p dist && touch dist/webhook.zip dist/provisioner.zip dist/reaper.zip
+      - working-directory: infra/envs/prod
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+  packer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-packer@main
+        with:
+          version: "1.11.2"
+      - run: packer fmt -check packer/runner.pkr.hcl
+      - run: |
+          packer init packer/runner.pkr.hcl
+          packer validate -syntax-only packer/runner.pkr.hcl
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sed -e 's/\${runner_ttl_minutes}/60/g' \
+              -e 's/\${jit_param_prefix}/\/runlet\/jit/g' \
+              -e 's/\${runner_version}/2.338.2/g' \
+              -e 's/\${runner_sha256_arm64}/670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945/g' \
+              -e 's/\${runner_sha256_x64}/baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40/g' \
+              scripts/runner-bootstrap.sh > /tmp/runner-bootstrap.sh
+          bash -n /tmp/runner-bootstrap.sh
+          shellcheck /tmp/runner-bootstrap.sh

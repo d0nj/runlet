@@ -1,0 +1,16 @@
+name: Demo Runlet Ephemeral Runner
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify-runner:
+    runs-on: [self-hosted, runlet-arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect ephemeral runner environment
+        run: |
+          uname -m
+          whoami
+          test ! -e /run/runlet-jit
+          go version || true
