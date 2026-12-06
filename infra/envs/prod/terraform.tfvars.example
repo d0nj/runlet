@@ -1,0 +1,17 @@
+aws_region              = "us-east-1"
+name_prefix             = "runlet"
+github_app_id           = 123456
+webhook_secret_param    = "/runlet/github/webhook-secret"
+github_private_key_param = "/runlet/github/app-private-key"
+runner_scope            = "repo"
+max_concurrent_runners  = 5
+enable_spot             = false
+create_kms_key          = false
+
+pools = {
+  "runlet-arm64" = {
+    instance_type  = "c7g.medium"
+    arch           = "arm64"
+    root_volume_gb = 20
+  }
+}
