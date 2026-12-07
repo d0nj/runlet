@@ -1,7 +1,7 @@
 LAMBDA_TARGETS := webhook provisioner reaper
 DIST_DIR := dist
 
-.PHONY: test vet build package clean $(LAMBDA_TARGETS)
+.PHONY: test vet build agent package clean $(LAMBDA_TARGETS)
 
 test:
 	go test -race -count=1 ./...
@@ -16,6 +16,10 @@ build: $(LAMBDA_TARGETS)
 
 $(LAMBDA_TARGETS):
 	go build -tags lambda.norpc -trimpath -ldflags="-s -w" -o $(DIST_DIR)/$@/bootstrap ./cmd/$@
+
+agent:
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(DIST_DIR)/runlet-agent-amd64 ./cmd/agent
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(DIST_DIR)/runlet-agent-arm64 ./cmd/agent
 
 package: build
 	go run ./tools/ziplambda $(LAMBDA_TARGETS)

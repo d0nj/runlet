@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -x /usr/local/bin/runlet-agent ]]; then
+  exit 0
+fi
+
 export PATH="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 RUNNER_TTL_MINUTES="${runner_ttl_minutes}"
@@ -186,7 +190,7 @@ fetch_and_delete_jit_config() {
   chown runner:runner "$JIT_FILE"
   chmod 0600 "$JIT_FILE"
 
-  aws ssm delete-parameter --region "$REGION" --name "$param_name" >/dev/null 2>&1 || true
+  aws ssm delete-parameter --region "$REGION" --name "$param_name" >/dev/null 2>&1 &
 }
 
 run_ephemeral_job() {

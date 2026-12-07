@@ -15,6 +15,7 @@ jobs:
           sudo -n true
           test "${ImageOS}" = "ubuntu24"
           test "${RUNNER_TOOL_CACHE}" = "/opt/hostedtoolcache"
+          docker info >/dev/null
           docker buildx version
           docker compose version
           gh --version

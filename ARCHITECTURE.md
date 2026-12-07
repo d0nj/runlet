@@ -15,13 +15,13 @@ flowchart LR
     PROV -->|2. RunInstances + ClientToken| EC2["Ephemeral EC2 Runner\n(Public Subnet, Outbound-Only SG)"]
     PROV -->|Terminate on completed| EC2
     PROV -->|3. generate-jitconfig| GHAPI
-    PROV -->|4. PutParameter SecureString\n(tag: owner-userid)| SSM["SSM Parameter Store\n(/runlet/jit/instance-id)"]
+    PROV -->|"4. PutParameter SecureString\n(tag: owner-userid)"| SSM["SSM Parameter Store\n(/runlet/jit/instance-id)"]
     EC2 -->|"5. Get & Delete own param\n(ABAC: aws:userid)"| SSM
     EC2 -->|"6. ./run.sh --jitconfig -> flush logs -> poweroff"| GHAPI
     EC2 -->|"7. Ship bootstrap tail"| CW["CloudWatch Logs\n(/runlet/runlet-runners)"]
     SCHED["EventBridge Scheduler\n(rate 5m)"] --> REAP["Lambda: reaper\n(Go / ARM64)"]
     REAP -->|Terminate expired EC2| EC2
-    REAP -->|Delete stale /runlet/jit/*| SSM
+    REAP -->|"Delete stale /runlet/jit/*"| SSM
 ```
 
 ## Request & Lifecycle Sequence
@@ -48,11 +48,11 @@ sequenceDiagram
     PR->>GH: POST .../runners/generate-jitconfig (single-use config)
     PR->>SSM: PutParameter /runlet/jit/<id> (tag owner-userid=<roleId>:<id>)
 
-    EC2->>EC2: Arm systemd-run TTL timer + EXIT poweroff trap
+    EC2->>EC2: runlet-agent.service (or bootstrap fallback): arm TTL timer + poweroff trap
     EC2->>SSM: GetParameter & DeleteParameter (/runlet/jit/<id>)
     EC2->>GH: runuser runner (ImageOS=ubuntu24, RUNNER_TOOL_CACHE) -> ./run.sh --jitconfig
     GH-->>EC2: Execute single job & deregister automatically
-    EC2->>EC2: EXIT trap -> flush /var/log/runlet-bootstrap.log tail to CloudWatch (/runlet/runlet-runners) -> poweroff -> terminate
+    EC2->>EC2: Flush logs to CloudWatch (/runlet/runlet-runners) -> poweroff -> terminate
 ```
 
 ## Security Boundaries
@@ -73,8 +73,8 @@ sequenceDiagram
 
 ## Key Engineering Trade-Offs
 
-1. **`RunInstances` vs. `StartInstances` (Warm Pool):** Fresh `RunInstances` guarantees clean-room isolation (no stale workspace or credential leakage across jobs) and **$0.00/mo idle EBS cost**, trading ~25–35s boot latency on a pre-baked AMI (or ~90s on stock Ubuntu 24.04 LTS).
-2. **Pre-baked Packer AMI + Stock Ubuntu 24.04 LTS Fallback:** `packer/runner.pkr.hcl` builds both `x86_64` (`t3.medium` default) and `arm64` (`c7g.medium` default) 30 GB AMIs with `actions/runner`, official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, `build-essential`, `python3`, `aws` CLI v2, passwordless `sudo`, `/opt/hostedtoolcache`, and `/etc/environment` (`ImageOS=ubuntu24`, `ImageVersion=24.04`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`), while `scripts/runner-bootstrap.sh` falls back to a SHA-256-verified install on vanilla Ubuntu 24.04 LTS and idempotently runs `configure_runner_env` so the stack deploys immediately without running Packer first.
+1. **`RunInstances` vs. `StartInstances` (Warm Pool):** Fresh `RunInstances` guarantees clean-room isolation (no stale workspace or credential leakage across jobs) and **$0.00/mo idle EBS cost**, trading short cold-boot latency on the fast-boot pre-baked Ubuntu 24.04 Minimal AMI (or ~90s on stock Ubuntu 24.04 LTS).
+2. **Fast-Boot Pre-baked Packer AMI + Stock Ubuntu 24.04 LTS Fallback:** `packer/runner.pkr.hcl` builds both `x86_64` (`t3.medium` default) and `arm64` (`c7g.medium` default) 30 GB AMIs on **Ubuntu 24.04 Minimal** (`ubuntu-noble-24.04-*-minimal-*`), baking in `/usr/local/bin/runlet-agent` (built via `make agent`) enabled as `runlet-agent.service` for early boot alongside `actions/runner`, official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, `build-essential`, `python3`, `cloud-guest-utils` (`growpart`), `aws` CLI v2, passwordless `sudo`, `/opt/hostedtoolcache`, and `/etc/environment` (`ImageOS=ubuntu24`, `ImageVersion=24.04`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`). To minimize boot overhead, the AMI disables `cloud-init` (`cloud-init.disabled`), configures direct `systemd-networkd` DHCPv4 (`/etc/netplan/99-runlet-dhcp.yaml`), sets static hostname `runlet-runner`, sets `GRUB_TIMEOUT=0`, purges boot bloat (`snapd`, `unattended-upgrades`, etc.), and enables `docker.socket` for on-demand Docker activation (`docker.service` and `containerd.service` disabled until first use). When `/usr/local/bin/runlet-agent` is present, `scripts/runner-bootstrap.sh` exits immediately (`exit 0`); on vanilla Ubuntu 24.04 LTS, it falls back to a SHA-256-verified install and `configure_runner_env` so the stack deploys immediately without running Packer first.
 3. **Drop-In Pools & Dynamic Label Overrides with Cost Guardrail:** Default pools provide 1-line `runs-on: ubuntu-latest` -> `runs-on: runlet-ubuntu-24.04` (`x86_64`) plus `runlet-ubuntu-24.04-arm64` (`arm64`). Workflows can also request dynamic overrides (`runs-on: [runlet, arch=x64, instance=c7i.large, spot=true]`) bounded by `allowed_instance_types` (`RUNLET_ALLOWED_INSTANCE_TYPES`). Launch templates omit static `credit_specification` so ephemeral `t3`/`t4g` instances keep AWS burst credits by default (`t_standard_credits = false`, `RUNLET_T_STANDARD_CREDITS=false`), while opt-in `t_standard_credits = true` applies `CreditSpecification = "standard"` per launch only on burstable `t*` instances without triggering EC2 `InvalidParameterCombination` on `c7i`/`c7g` overrides.
 4. **`generate-jitconfig` vs. Registration Tokens:** Eliminates 60-minute reusable registration tokens and enforces `--ephemeral` behavior and runner labels server-side on GitHub.
 5. **3-Layer Idempotency & Bounded Concurrency:**

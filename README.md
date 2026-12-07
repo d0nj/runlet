@@ -92,20 +92,23 @@ Requested `instance=<type>` overrides are checked against `allowed_instance_type
 
 ## 5. Optional: Bake Fast-Boot AMIs with Packer
 
-Without custom AMIs, `scripts/runner-bootstrap.sh` automatically installs AWS CLI v2, official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, build tools, Python 3, passwordless `sudo`, `/opt/hostedtoolcache`, and SHA-256-verified `actions/runner` on stock Ubuntu 24.04 LTS (~90s boot). To cut startup latency to ~25–35s, build AMIs for both architectures:
+Without custom AMIs, `scripts/runner-bootstrap.sh` automatically installs AWS CLI v2, official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, build tools, Python 3, passwordless `sudo`, `/opt/hostedtoolcache`, and SHA-256-verified `actions/runner` on stock Ubuntu 24.04 LTS (~90s boot).
+
+For fast-boot AMIs, `packer/runner.pkr.hcl` starts from **Ubuntu 24.04 Minimal**, bakes in `/usr/local/bin/runlet-agent` as an early-boot systemd unit (`runlet-agent.service`), disables `cloud-init`, configures direct `systemd-networkd` DHCPv4, sets `GRUB_TIMEOUT=0`, purges boot bloat, and enables `docker.socket` for on-demand Docker activation. Build `runlet-agent` first with `make agent`, then build AMIs for both architectures:
 
 ```bash
+make agent
 packer init packer/runner.pkr.hcl
 packer build -var "arch=x86_64" -var "aws_region=us-east-1" packer/runner.pkr.hcl
 packer build -var "arch=arm64" -var "aws_region=us-east-1" packer/runner.pkr.hcl
 ```
 
-Set the resulting AMI IDs in `pools["runlet-ubuntu-24.04"].ami_id` and `pools["runlet-ubuntu-24.04-arm64"].ami_id` inside `infra/envs/prod/terraform.tfvars` and re-run `terraform apply`.
+You can also pass `-var "agent_binary=/path/to/runlet-agent"` to override the default `dist/runlet-agent-{amd64,arm64}` path. Set the resulting AMI IDs in `pools["runlet-ubuntu-24.04"].ami_id` and `pools["runlet-ubuntu-24.04-arm64"].ami_id` inside `infra/envs/prod/terraform.tfvars` and re-run `terraform apply`.
 
 ## 6. Verify End-to-End
 
 1. Trigger `.github/workflows/demo-runlet.yml` via **Actions -> Demo Runlet Ephemeral Runner -> Run workflow**.
-2. Confirm the job runs on `runlet-ubuntu-24.04` (`x86_64`) as `runner` with passwordless `sudo`, `ImageOS=ubuntu24`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, Docker Buildx/Compose, `gh`, `python3`, and no `/run/runlet/jit` file present.
+2. Confirm the job runs on `runlet-ubuntu-24.04` (`x86_64`) as `runner` with passwordless `sudo`, `ImageOS=ubuntu24`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, Docker (`docker info` via socket activation, Buildx, Compose), `gh`, `python3`, and no `/run/runlet/jit` file present.
 3. Verify in the EC2 console (or via `aws ec2 describe-instances --filters Name=tag:runlet:managed,Values=true`) that the instance transitions to `terminated` immediately after the job completes (or after cancelling a job via `workflow_job: completed` early cleanup).
 4. Inspect runner bootstrap logs in CloudWatch Logs under `/runlet/runlet-runners` (log stream `<instance-id>`).
 
