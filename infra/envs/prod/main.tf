@@ -29,6 +29,7 @@ module "runner" {
   runner_sha256_arm64      = var.runner_sha256_arm64
   runner_sha256_x64        = var.runner_sha256_x64
   pools                    = var.pools
+  log_retention_days       = var.log_retention_days
   tags                     = local.common_tags
 }
 
@@ -59,6 +60,7 @@ module "control_plane" {
   jit_param_prefix                 = var.jit_param_prefix
   kms_key_arn                      = module.runner.kms_key_arn
   enable_spot                      = var.enable_spot
+  t_standard_credits               = var.t_standard_credits
   webhook_reserved_concurrency     = var.webhook_reserved_concurrency
   provisioner_reserved_concurrency = var.provisioner_reserved_concurrency
   reaper_reserved_concurrency      = var.reaper_reserved_concurrency

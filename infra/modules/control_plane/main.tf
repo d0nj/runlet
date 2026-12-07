@@ -136,6 +136,7 @@ resource "aws_lambda_function" "provisioner" {
       RUNLET_QUEUE_URL                = aws_sqs_queue.jobs.url
       RUNLET_CAPACITY_BACKOFF_SECONDS = tostring(var.capacity_backoff_seconds)
       RUNLET_ENABLE_SPOT              = tostring(var.enable_spot)
+      RUNLET_T_STANDARD_CREDITS       = tostring(var.t_standard_credits)
     }
   }
 

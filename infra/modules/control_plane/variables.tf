@@ -115,6 +115,11 @@ variable "enable_spot" {
   default = false
 }
 
+variable "t_standard_credits" {
+  type    = bool
+  default = false
+}
+
 variable "webhook_reserved_concurrency" {
   type    = number
   default = -1

@@ -533,51 +533,74 @@ func TestProvisionerInstanceGuardrailsAndOverrides(t *testing.T) {
 		}
 	})
 
-	t.Run("allowed instance override sets standard cpu credits for t-family only", func(t *testing.T) {
+	t.Run("standard cpu credits respects RUNLET_T_STANDARD_CREDITS for t-family vs c-family", func(t *testing.T) {
 		cases := []struct {
-			name         string
-			pool         string
-			poolTypes    map[string]string
-			jobInstance  string
-			wantInstance string
-			wantCredits  bool
+			name            string
+			standardCredits bool
+			pool            string
+			poolTypes       map[string]string
+			jobInstance     string
+			wantInstance    string
+			wantCredits     bool
 		}{
 			{
-				name:         "t4g override enables standard cpu credits",
-				pool:         "runlet-arm64",
-				jobInstance:  "t4g.medium",
-				wantInstance: "t4g.medium",
-				wantCredits:  true,
+				name:            "default false leaves t4g override unlimited",
+				standardCredits: false,
+				pool:            "runlet-arm64",
+				jobInstance:     "t4g.medium",
+				wantInstance:    "t4g.medium",
+				wantCredits:     false,
 			},
 			{
-				name:         "c7g override disables standard cpu credits",
-				pool:         "runlet-arm64",
-				poolTypes:    map[string]string{"runlet-arm64": "t4g.small"},
-				jobInstance:  "c7g.large",
-				wantInstance: "c7g.large",
-				wantCredits:  false,
+				name:            "default false leaves pool default t-family unlimited",
+				standardCredits: false,
+				pool:            "runlet-arm64",
+				poolTypes:       map[string]string{"RUNLET-ARM64": "t4g.small"},
+				jobInstance:     "",
+				wantInstance:    "",
+				wantCredits:     false,
 			},
 			{
-				name:         "pool default t-family enables standard cpu credits without instance override",
-				pool:         "runlet-arm64",
-				poolTypes:    map[string]string{"RUNLET-ARM64": "t4g.small"},
-				jobInstance:  "",
-				wantInstance: "",
-				wantCredits:  true,
+				name:            "true enables standard cpu credits for t4g override",
+				standardCredits: true,
+				pool:            "runlet-arm64",
+				jobInstance:     "t4g.medium",
+				wantInstance:    "t4g.medium",
+				wantCredits:     true,
 			},
 			{
-				name:         "pool default c-family disables standard cpu credits without instance override",
-				pool:         "runlet-arm64",
-				poolTypes:    map[string]string{"runlet-arm64": "c7g.large"},
-				jobInstance:  "",
-				wantInstance: "",
-				wantCredits:  false,
+				name:            "true disables standard cpu credits for c7g override",
+				standardCredits: true,
+				pool:            "runlet-arm64",
+				poolTypes:       map[string]string{"runlet-arm64": "t4g.small"},
+				jobInstance:     "c7g.large",
+				wantInstance:    "c7g.large",
+				wantCredits:     false,
+			},
+			{
+				name:            "true enables standard cpu credits for pool default t-family",
+				standardCredits: true,
+				pool:            "runlet-arm64",
+				poolTypes:       map[string]string{"RUNLET-ARM64": "t4g.small"},
+				jobInstance:     "",
+				wantInstance:    "",
+				wantCredits:     true,
+			},
+			{
+				name:            "true disables standard cpu credits for pool default c-family",
+				standardCredits: true,
+				pool:            "runlet-arm64",
+				poolTypes:       map[string]string{"runlet-arm64": "c7g.large"},
+				jobInstance:     "",
+				wantInstance:    "",
+				wantCredits:     false,
 			},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				cfg := testProvisionerConfig()
+				cfg.StandardCPUCredits = tc.standardCredits
 				cfg.PoolInstanceTypes = tc.poolTypes
 				cfg.AllowedInstanceTypes = []string{"T4G.MEDIUM", "c7g.large"}
 
@@ -634,6 +657,95 @@ func TestProvisionerInstanceGuardrailsAndOverrides(t *testing.T) {
 		}
 		if len(ec2.launchCalls) != 1 || ec2.launchCalls[0].Spot {
 			t.Fatalf("expected Spot=false launch call, got %+v", ec2.launchCalls)
+		}
+	})
+}
+
+func TestProvisionerCompletedCleanup(t *testing.T) {
+	t.Run("terminates matching active instance and deletes jit param even at max capacity", func(t *testing.T) {
+		cfg := testProvisionerConfig()
+		cfg.MaxConcurrentRunners = 1
+
+		gh := &fakeGitHub{
+			tokenErr: errors.New("github should not be called"),
+		}
+		ec2 := &fakeEC2{
+			instances: []awsclient.ManagedInstance{
+				{ID: "i-other", JobID: "9999"},
+				{ID: "i-match", JobID: "5001"},
+			},
+		}
+		ssm := &fakeSSM{}
+		sqs := &fakeSQS{}
+
+		job := testJobRequest()
+		job.Action = webhook.ActionCompleted
+
+		p := NewProvisioner(cfg, gh, ec2, ssm, sqs, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "rcpt-1", job)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Outcome != OutcomeTerminatedCompleted || res.Retry {
+			t.Fatalf("got res=%+v, want terminated_completed without retry", res)
+		}
+		if !reflect.DeepEqual(ec2.terminatedIDs, []string{"i-match"}) {
+			t.Fatalf("got terminated %v, want [i-match]", ec2.terminatedIDs)
+		}
+		if !reflect.DeepEqual(ssm.deleted, []string{"/runlet/jit/i-match"}) {
+			t.Fatalf("got deleted params %v, want [/runlet/jit/i-match]", ssm.deleted)
+		}
+		if len(ec2.launchCalls) != 0 || len(sqs.visibilityCalls) != 0 {
+			t.Fatalf("unexpected launch=%d or visibility=%d calls", len(ec2.launchCalls), len(sqs.visibilityCalls))
+		}
+	})
+
+	t.Run("ssm delete error is best effort", func(t *testing.T) {
+		ec2 := &fakeEC2{
+			instances: []awsclient.ManagedInstance{
+				{ID: "i-match", JobID: "5001"},
+			},
+		}
+		ssm := &fakeSSM{
+			deleteErrFn: func(name string) error {
+				return errors.New("ssm error")
+			},
+		}
+
+		job := testJobRequest()
+		job.Action = webhook.ActionCompleted
+
+		p := NewProvisioner(testProvisionerConfig(), &fakeGitHub{}, ec2, ssm, &fakeSQS{}, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "r", job)
+		if err != nil || res.Outcome != OutcomeTerminatedCompleted || res.Retry {
+			t.Fatalf("got res=%+v err=%v", res, err)
+		}
+		if !reflect.DeepEqual(ec2.terminatedIDs, []string{"i-match"}) {
+			t.Fatalf("got terminated %v, want [i-match]", ec2.terminatedIDs)
+		}
+	})
+
+	t.Run("no-op when no active instance exists", func(t *testing.T) {
+		ec2 := &fakeEC2{
+			instances: []awsclient.ManagedInstance{
+				{ID: "i-other", JobID: "9999"},
+			},
+		}
+		ssm := &fakeSSM{}
+
+		job := testJobRequest()
+		job.Action = webhook.ActionCompleted
+
+		p := NewProvisioner(testProvisionerConfig(), &fakeGitHub{}, ec2, ssm, &fakeSQS{}, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "r", job)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Outcome != OutcomeTerminatedCompleted || res.Retry {
+			t.Fatalf("got res=%+v, want terminated_completed without retry", res)
+		}
+		if len(ec2.terminatedIDs) != 0 || len(ssm.deleted) != 0 {
+			t.Fatalf("expected no ec2 terminate or ssm delete, got terminated=%v deleted=%v", ec2.terminatedIDs, ssm.deleted)
 		}
 	})
 }

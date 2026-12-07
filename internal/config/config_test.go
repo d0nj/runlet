@@ -134,6 +134,9 @@ func TestLoadProvisioner(t *testing.T) {
 		if cfg.EnableSpot {
 			t.Fatal("expected EnableSpot false by default")
 		}
+		if cfg.StandardCPUCredits {
+			t.Fatal("expected StandardCPUCredits false by default")
+		}
 		wantSubnets := []string{"subnet-11111111", "subnet-22222222"}
 		if !reflect.DeepEqual(cfg.SubnetIDs, wantSubnets) {
 			t.Fatalf("got subnets %v, want %v", cfg.SubnetIDs, wantSubnets)
@@ -164,6 +167,7 @@ func TestLoadProvisioner(t *testing.T) {
 		t.Setenv("RUNLET_KMS_KEY_ID", "arn:aws:kms:us-east-1:123456789012:key/abc")
 		t.Setenv("RUNLET_CAPACITY_BACKOFF_SECONDS", "45")
 		t.Setenv("RUNLET_ENABLE_SPOT", "true")
+		t.Setenv("RUNLET_T_STANDARD_CREDITS", "true")
 
 		cfg, err := LoadProvisioner()
 		if err != nil {
@@ -181,8 +185,8 @@ func TestLoadProvisioner(t *testing.T) {
 		if cfg.JITParamPrefix != "/custom/jit" || cfg.KMSKeyID != "arn:aws:kms:us-east-1:123456789012:key/abc" {
 			t.Fatalf("got prefix=%q kms=%q", cfg.JITParamPrefix, cfg.KMSKeyID)
 		}
-		if cfg.CapacityBackoff != 45*time.Second || !cfg.EnableSpot {
-			t.Fatalf("got backoff=%v spot=%v", cfg.CapacityBackoff, cfg.EnableSpot)
+		if cfg.CapacityBackoff != 45*time.Second || !cfg.EnableSpot || !cfg.StandardCPUCredits {
+			t.Fatalf("got backoff=%v spot=%v standard_cpu_credits=%v", cfg.CapacityBackoff, cfg.EnableSpot, cfg.StandardCPUCredits)
 		}
 		wantTemplates := map[string]string{
 			"runlet-arm64": "lt-111",
@@ -249,6 +253,7 @@ func TestLoadProvisioner(t *testing.T) {
 		{"jit prefix trailing slash", "RUNLET_JIT_PARAM_PREFIX", "/runlet/jit/"},
 		{"backoff too low", "RUNLET_CAPACITY_BACKOFF_SECONDS", "4"},
 		{"invalid bool", "RUNLET_ENABLE_SPOT", "notabool"},
+		{"invalid standard cpu credits bool", "RUNLET_T_STANDARD_CREDITS", "notabool"},
 	}
 
 	for _, tc := range invalidCases {

@@ -27,6 +27,7 @@ const (
 	OutcomeSkippedDisallowedInstance ProvisionOutcome = "skipped_disallowed_instance"
 	OutcomeSkippedArchMismatch       ProvisionOutcome = "skipped_arch_mismatch"
 	OutcomeDeferredCapacity          ProvisionOutcome = "deferred_capacity"
+	OutcomeTerminatedCompleted       ProvisionOutcome = "terminated_completed"
 )
 
 type GitHubService interface {
@@ -44,6 +45,7 @@ type EC2Service interface {
 
 type SSMService interface {
 	PutJITConfig(ctx context.Context, name, value, kmsKeyID, ownerUserID string, expiresAt time.Time) error
+	DeleteParameter(ctx context.Context, name string) error
 }
 
 type SQSService interface {
@@ -94,6 +96,10 @@ func (p *Provisioner) Provision(ctx context.Context, messageID, receiptHandle st
 		return ProvisionResult{}, errors.New("job request is nil")
 	}
 
+	if job.Action == webhook.ActionCompleted {
+		return p.terminateCompleted(ctx, job.JobID)
+	}
+
 	launchTemplateID, ok := lookupPoolValue(p.cfg.PoolTemplates, job.Pool)
 	if !ok {
 		p.logger.Warn("unknown runner pool", "pool", job.Pool, "job_id", job.JobID)
@@ -114,7 +120,7 @@ func (p *Provisioner) Provision(ctx context.Context, messageID, receiptHandle st
 		effectiveInstanceType, _ = lookupPoolValue(p.cfg.PoolInstanceTypes, job.Pool)
 	}
 
-	standardCPUCredits := strings.HasPrefix(strings.ToLower(effectiveInstanceType), "t")
+	standardCPUCredits := p.cfg.StandardCPUCredits && strings.HasPrefix(strings.ToLower(effectiveInstanceType), "t")
 	effectiveSpot := p.cfg.EnableSpot
 	if job.Spot != nil {
 		effectiveSpot = *job.Spot
@@ -199,6 +205,36 @@ func (p *Provisioner) Provision(ctx context.Context, messageID, receiptHandle st
 		InstanceID: instanceID,
 		RunnerID:   jit.RunnerID,
 	}, nil
+}
+
+func (p *Provisioner) terminateCompleted(ctx context.Context, jobID int64) (ProvisionResult, error) {
+	active, err := p.ec2.ListManagedInstances(ctx)
+	if err != nil {
+		return ProvisionResult{Retry: true}, err
+	}
+
+	jobIDStr := strconv.FormatInt(jobID, 10)
+	var matchedIDs []string
+	for _, inst := range active {
+		if inst.JobID == jobIDStr {
+			matchedIDs = append(matchedIDs, inst.ID)
+		}
+	}
+
+	if len(matchedIDs) > 0 {
+		if err := p.ec2.TerminateInstances(ctx, matchedIDs); err != nil {
+			return ProvisionResult{Retry: true}, err
+		}
+		for _, id := range matchedIDs {
+			paramName := fmt.Sprintf("%s/%s", p.cfg.JITParamPrefix, id)
+			if err := p.ssm.DeleteParameter(ctx, paramName); err != nil {
+				p.logger.Warn("failed deleting jit parameter for completed job", "job_id", jobID, "instance_id", id, "parameter", paramName, "error", err)
+			}
+		}
+		p.logger.Info("terminated instances for completed job", "job_id", jobID, "instance_ids", matchedIDs)
+	}
+
+	return ProvisionResult{Outcome: OutcomeTerminatedCompleted}, nil
 }
 
 func lookupPoolValue(values map[string]string, pool string) (string, bool) {

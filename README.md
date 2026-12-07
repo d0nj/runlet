@@ -2,7 +2,7 @@
 
 **Runlet** is an open-source, event-driven self-hosted GitHub Actions runner orchestrator on AWS built in **Go** (`provided.al2023`, ARM64) and **Terraform**.
 
-When a GitHub Actions workflow job queues with a matching runner label (such as `runlet-ubuntu-24.04`, `runlet-ubuntu-24.04-arm64`, or dynamic `[runlet, ...]`), Runlet wakes up via webhook, authenticates as a GitHub App, mints a single-use Just-in-Time (`generate-jitconfig`) configuration, provisions an ephemeral EC2 instance, runs the single job, and terminates the instance immediately upon exit—with **$0 idle compute cost**.
+When a GitHub Actions workflow job queues with a matching runner label (such as `runlet-ubuntu-24.04`, `runlet-ubuntu-24.04-arm64`, or dynamic `[runlet, ...]`), Runlet wakes up via webhook, authenticates as a GitHub App, mints a single-use Just-in-Time (`generate-jitconfig`) configuration, provisions an ephemeral EC2 instance, ships runner bootstrap logs to CloudWatch (`/runlet/runlet-runners`), runs the single job, and terminates the instance immediately upon exit (or upon `workflow_job: completed` if cancelled early)—with **$0 idle compute cost**.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for sequence diagrams, IAM boundaries, and engineering trade-offs.
 
@@ -55,7 +55,7 @@ terraform init
 terraform apply
 ```
 
-> **Note:** On AWS Free Tier accounts where `c7g.medium` is restricted, you can override `pools["runlet-ubuntu-24.04-arm64"].instance_type` to `t4g.small` in `terraform.tfvars` (the provisioner automatically applies `CreditSpecification = "standard"` per launch for `t*` instances).
+> **Note:** By default (`t_standard_credits = false`), ephemeral `t3`/`t4g` runners use AWS burst credits (`unlimited` default) for short jobs. Set `t_standard_credits = true` in `terraform.tfvars` (passed as `RUNLET_T_STANDARD_CREDITS`) to opt into `CreditSpecification = "standard"` for `t*` instances (for example, to avoid surplus credit charges on long CPU-bound jobs). On AWS Free Tier accounts where `c7g.medium` is restricted, you can also override `pools["runlet-ubuntu-24.04-arm64"].instance_type` to `t4g.small`.
 
 Copy the `webhook_url` output from Terraform into your GitHub App's **Webhook URL** setting.
 
@@ -106,7 +106,8 @@ Set the resulting AMI IDs in `pools["runlet-ubuntu-24.04"].ami_id` and `pools["r
 
 1. Trigger `.github/workflows/demo-runlet.yml` via **Actions -> Demo Runlet Ephemeral Runner -> Run workflow**.
 2. Confirm the job runs on `runlet-ubuntu-24.04` (`x86_64`) as `runner` with passwordless `sudo`, `ImageOS=ubuntu24`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, Docker Buildx/Compose, `gh`, `python3`, and no `/run/runlet/jit` file present.
-3. Verify in the EC2 console (or via `aws ec2 describe-instances --filters Name=tag:runlet:managed,Values=true`) that the instance transitions to `terminated` immediately after the job completes.
+3. Verify in the EC2 console (or via `aws ec2 describe-instances --filters Name=tag:runlet:managed,Values=true`) that the instance transitions to `terminated` immediately after the job completes (or after cancelling a job via `workflow_job: completed` early cleanup).
+4. Inspect runner bootstrap logs in CloudWatch Logs under `/runlet/runlet-runners` (log stream `<instance-id>`).
 
 ## 7. Teardown
 

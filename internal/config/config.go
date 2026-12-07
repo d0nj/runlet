@@ -32,6 +32,7 @@ type ProvisionerConfig struct {
 	QueueURL             string
 	CapacityBackoff      time.Duration
 	EnableSpot           bool
+	StandardCPUCredits   bool
 }
 
 type ReaperConfig struct {
@@ -158,6 +159,11 @@ func LoadProvisioner() (ProvisionerConfig, error) {
 		return ProvisionerConfig{}, err
 	}
 
+	standardCPUCredits, err := parseBoolEnv("RUNLET_T_STANDARD_CREDITS", false)
+	if err != nil {
+		return ProvisionerConfig{}, err
+	}
+
 	return ProvisionerConfig{
 		GitHubAppID:           appID,
 		GitHubPrivateKeyParam: privateKeyParam,
@@ -176,6 +182,7 @@ func LoadProvisioner() (ProvisionerConfig, error) {
 		QueueURL:              queueURL,
 		CapacityBackoff:       time.Duration(backoffSeconds) * time.Second,
 		EnableSpot:            enableSpot,
+		StandardCPUCredits:    standardCPUCredits,
 	}, nil
 }
 

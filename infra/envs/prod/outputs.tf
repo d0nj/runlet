@@ -17,3 +17,7 @@ output "pool_template_ids" {
 output "runner_role_arn" {
   value = module.runner.runner_role_arn
 }
+
+output "runner_log_group_name" {
+  value = module.runner.runner_log_group_name
+}

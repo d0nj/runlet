@@ -8,6 +8,10 @@ JIT_PARAM_PREFIX="${jit_param_prefix}"
 RUNNER_VERSION="${runner_version}"
 RUNNER_SHA256_ARM64="${runner_sha256_arm64}"
 RUNNER_SHA256_X64="${runner_sha256_x64}"
+RUNNER_LOG_GROUP="${runner_log_group}"
+LOG_FILE="/var/log/runlet-bootstrap.log"
+
+exec > >(tee -a "$LOG_FILE") 2>&1
 
 JIT_DIR="/run/runlet"
 JIT_FILE="/run/runlet/jit"
@@ -15,8 +19,27 @@ RUNNER_DIR="/opt/actions-runner"
 INSTANCE_ID=""
 REGION=""
 
+flush_logs_to_cloudwatch() {
+  if [[ -z "$INSTANCE_ID" || -z "$REGION" || -z "$RUNNER_LOG_GROUP" ]]; then
+    return 0
+  fi
+  if ! command -v aws >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || [[ ! -s "$LOG_FILE" ]]; then
+    return 0
+  fi
+
+  local events_json
+  events_json=$(tail -n 200 "$LOG_FILE" | jq -Rs --argjson ts "$(date +%s)000" '[{"timestamp":$ts,"message":.}]') || return 0
+  if [[ -z "$events_json" ]]; then
+    return 0
+  fi
+
+  aws logs create-log-stream --region "$REGION" --log-group-name "$RUNNER_LOG_GROUP" --log-stream-name "$INSTANCE_ID" >/dev/null 2>&1 || true
+  aws logs put-log-events --region "$REGION" --log-group-name "$RUNNER_LOG_GROUP" --log-stream-name "$INSTANCE_ID" --log-events "$events_json" >/dev/null 2>&1 || true
+}
+
 shutdown_now() {
   rm -rf "$JIT_DIR"
+  flush_logs_to_cloudwatch || true
   /usr/sbin/poweroff || shutdown -h now || true
 }
 

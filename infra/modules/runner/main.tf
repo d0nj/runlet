@@ -43,6 +43,12 @@ resource "aws_iam_role" "runner" {
   tags = var.tags
 }
 
+resource "aws_cloudwatch_log_group" "runners" {
+  name              = "/runlet/${var.name_prefix}-runners"
+  retention_in_days = var.log_retention_days
+  tags              = var.tags
+}
+
 resource "aws_iam_role_policy" "runner" {
   name = "${var.name_prefix}-runner-policy"
   role = aws_iam_role.runner.id
@@ -64,6 +70,15 @@ resource "aws_iam_role_policy" "runner" {
               "aws:ResourceTag/runlet:owner-userid" = "$${aws:userid}"
             }
           }
+        },
+        {
+          Sid    = "WriteRunnerBootstrapLogs"
+          Effect = "Allow"
+          Action = [
+            "logs:CreateLogStream",
+            "logs:PutLogEvents"
+          ]
+          Resource = "${aws_cloudwatch_log_group.runners.arn}:*"
         }
       ],
       var.create_kms_key ? [
@@ -123,6 +138,7 @@ resource "aws_launch_template" "pool" {
   user_data = base64encode(templatefile("${path.module}/../../../scripts/runner-bootstrap.sh", {
     runner_ttl_minutes  = var.runner_ttl_minutes
     jit_param_prefix    = var.jit_param_prefix
+    runner_log_group    = aws_cloudwatch_log_group.runners.name
     runner_version      = var.runner_version
     runner_sha256_arm64 = var.runner_sha256_arm64
     runner_sha256_x64   = var.runner_sha256_x64

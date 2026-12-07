@@ -158,11 +158,60 @@ func TestParseWorkflowJob(t *testing.T) {
 		if !reflect.DeepEqual(req.Labels, []string{"self-hosted", "runlet-arm64"}) {
 			t.Fatalf("unexpected labels: %v", req.Labels)
 		}
-		if req.DeduplicationID() != "job-9001" {
+		if req.Action != ActionQueued {
+			t.Fatalf("got action %q, want %q", req.Action, ActionQueued)
+		}
+		if req.DeduplicationID() != "job-9001-queued" {
 			t.Fatalf("got dedup ID %q", req.DeduplicationID())
 		}
 		if req.MessageGroupID() != "job-9001" {
 			t.Fatalf("got group ID %q", req.MessageGroupID())
+		}
+	})
+
+	t.Run("valid completed job shares message group and has distinct dedup id", func(t *testing.T) {
+		completedBody := []byte(`{
+			"action": "completed",
+			"workflow_job": {
+				"id": 9001,
+				"run_id": 42,
+				"name": "build-and-test",
+				"labels": ["self-hosted", "runlet-arm64"]
+			},
+			"repository": {
+				"name": "runlet",
+				"owner": {"login": "d0nj"}
+			},
+			"installation": {"id": 777}
+		}`)
+
+		queuedReq, _, err := ParseWorkflowJob(EventWorkflowJob, "deliv-1", validBody, pools)
+		if err != nil {
+			t.Fatalf("unexpected queued error: %v", err)
+		}
+		completedReq, reason, err := ParseWorkflowJob(EventWorkflowJob, "deliv-2", completedBody, pools)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if reason != "" || completedReq == nil {
+			t.Fatalf("got req=%+v reason=%q", completedReq, reason)
+		}
+		if completedReq.Action != ActionCompleted {
+			t.Fatalf("got action %q, want %q", completedReq.Action, ActionCompleted)
+		}
+		if completedReq.DeduplicationID() != "job-9001-completed" {
+			t.Fatalf("got dedup ID %q", completedReq.DeduplicationID())
+		}
+		if completedReq.DeduplicationID() == queuedReq.DeduplicationID() {
+			t.Fatalf("expected distinct dedup IDs for queued and completed, both %q", completedReq.DeduplicationID())
+		}
+		if completedReq.MessageGroupID() != queuedReq.MessageGroupID() || completedReq.MessageGroupID() != "job-9001" {
+			t.Fatalf("expected shared group ID job-9001, got queued=%q completed=%q", queuedReq.MessageGroupID(), completedReq.MessageGroupID())
+		}
+
+		defaulted := JobRequest{JobID: 9001}
+		if defaulted.DeduplicationID() != "job-9001-queued" {
+			t.Fatalf("expected empty action to default to queued dedup ID, got %q", defaulted.DeduplicationID())
 		}
 	})
 
@@ -199,12 +248,6 @@ func TestParseWorkflowJob(t *testing.T) {
 			eventType:  "ping",
 			body:       `{"zen":"ok"}`,
 			wantReason: "ignored event: ping",
-		},
-		{
-			name:       "completed action ignored",
-			eventType:  EventWorkflowJob,
-			body:       `{"action":"completed","workflow_job":{"id":1,"labels":["runlet-arm64"]}}`,
-			wantReason: "ignored action: completed",
 		},
 		{
 			name:       "in_progress action ignored",

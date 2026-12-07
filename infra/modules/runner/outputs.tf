@@ -21,3 +21,7 @@ output "runner_role_unique_id" {
 output "kms_key_arn" {
   value = var.create_kms_key ? aws_kms_key.runlet[0].arn : ""
 }
+
+output "runner_log_group_name" {
+  value = aws_cloudwatch_log_group.runners.name
+}

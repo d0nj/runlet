@@ -13,6 +13,7 @@ import (
 const (
 	EventWorkflowJob = "workflow_job"
 	ActionQueued     = "queued"
+	ActionCompleted  = "completed"
 )
 
 var (
@@ -49,6 +50,7 @@ type Installation struct {
 }
 
 type JobRequest struct {
+	Action         string   `json:"action,omitempty"`
 	DeliveryID     string   `json:"delivery_id"`
 	InstallationID int64    `json:"installation_id"`
 	Owner          string   `json:"owner"`
@@ -63,7 +65,11 @@ type JobRequest struct {
 }
 
 func (r JobRequest) DeduplicationID() string {
-	return fmt.Sprintf("job-%d", r.JobID)
+	action := r.Action
+	if action == "" {
+		action = ActionQueued
+	}
+	return fmt.Sprintf("job-%d-%s", r.JobID, action)
 }
 
 func (r JobRequest) MessageGroupID() string {
@@ -80,7 +86,7 @@ func ParseWorkflowJob(eventType, deliveryID string, body []byte, poolLabels []st
 		return nil, "", fmt.Errorf("%w: %v", ErrInvalidPayload, err)
 	}
 
-	if event.Action != ActionQueued {
+	if event.Action != ActionQueued && event.Action != ActionCompleted {
 		return nil, "ignored action: " + event.Action, nil
 	}
 
@@ -97,6 +103,7 @@ func ParseWorkflowJob(eventType, deliveryID string, body []byte, poolLabels []st
 	}
 
 	return &JobRequest{
+		Action:         event.Action,
 		DeliveryID:     deliveryID,
 		InstallationID: event.Installation.ID,
 		Owner:          event.Repository.Owner.Login,

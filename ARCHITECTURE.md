@@ -6,17 +6,19 @@ Runlet is an event-driven, zero-idle-cost GitHub Actions self-hosted runner orch
 
 ```mermaid
 flowchart LR
-    GH["GitHub Actions\n(workflow_job: queued)"] -->|HTTPS POST + HMAC-SHA256| APIGW["API Gateway HTTP API\n(Stage Throttling)"]
+    GH["GitHub Actions\n(workflow_job: queued / completed)"] -->|HTTPS POST + HMAC-SHA256| APIGW["API Gateway HTTP API\n(Stage Throttling)"]
     APIGW --> WH["Lambda: webhook\n(Go / ARM64)"]
-    WH -->|"Enqueue (Dedup: job-ID)"| SQS["SQS FIFO Queue"]
+    WH -->|"Enqueue queued / completed\n(Dedup: job-<id>-<action>)"| SQS["SQS FIFO Queue"]
     SQS -->|ESM MaxConcurrency=2| PROV["Lambda: provisioner\n(Go / ARM64)"]
     SQS -->|MaxReceiveCount=10| DLQ["SQS FIFO DLQ + Alarm"]
     PROV -->|1. Verify job still queued| GHAPI["GitHub REST API\n(App JWT -> Installation Token)"]
     PROV -->|2. RunInstances + ClientToken| EC2["Ephemeral EC2 Runner\n(Public Subnet, Outbound-Only SG)"]
+    PROV -->|Terminate on completed| EC2
     PROV -->|3. generate-jitconfig| GHAPI
     PROV -->|4. PutParameter SecureString\n(tag: owner-userid)| SSM["SSM Parameter Store\n(/runlet/jit/instance-id)"]
     EC2 -->|"5. Get & Delete own param\n(ABAC: aws:userid)"| SSM
-    EC2 -->|"6. ./run.sh --jitconfig -> poweroff"| GHAPI
+    EC2 -->|"6. ./run.sh --jitconfig -> flush logs -> poweroff"| GHAPI
+    EC2 -->|"7. Ship bootstrap tail"| CW["CloudWatch Logs\n(/runlet/runlet-runners)"]
     SCHED["EventBridge Scheduler\n(rate 5m)"] --> REAP["Lambda: reaper\n(Go / ARM64)"]
     REAP -->|Terminate expired EC2| EC2
     REAP -->|Delete stale /runlet/jit/*| SSM
@@ -36,7 +38,7 @@ sequenceDiagram
 
     GH->>WH: POST /webhook (workflow_job: queued)
     WH->>WH: Verify X-Hub-Signature-256 & match pool/dynamic label
-    WH->>SQS: SendMessage (MessageGroupId & DedupId = job-<id>)
+    WH->>SQS: SendMessage (MessageGroupId = job-<id>, DedupId = job-<id>-<action>)
     WH-->>GH: 202 Accepted (<50ms)
 
     SQS->>PR: Deliver job record (BatchSize=1)
@@ -50,7 +52,7 @@ sequenceDiagram
     EC2->>SSM: GetParameter & DeleteParameter (/runlet/jit/<id>)
     EC2->>GH: runuser runner (ImageOS=ubuntu24, RUNNER_TOOL_CACHE) -> ./run.sh --jitconfig
     GH-->>EC2: Execute single job & deregister automatically
-    EC2->>EC2: EXIT trap -> poweroff -> InstanceInitiatedShutdownBehavior=terminate
+    EC2->>EC2: EXIT trap -> flush /var/log/runlet-bootstrap.log tail to CloudWatch (/runlet/runlet-runners) -> poweroff -> terminate
 ```
 
 ## Security Boundaries
@@ -59,10 +61,10 @@ sequenceDiagram
 
 | Principal | Permissions | Guardrails & Scoping |
 | :--- | :--- | :--- |
-| **Webhook Lambda** | `ssm:GetParameter`, `sqs:SendMessage`, CloudWatch Logs | Scoped to exact webhook-secret parameter ARN, exact SQS queue ARN, and its own log group ARN. Zero EC2 or GitHub App key access. |
+| **Webhook Lambda** | `ssm:GetParameter`, `sqs:SendMessage`, CloudWatch Logs | Scoped to exact webhook-secret parameter ARN, exact SQS queue ARN, and its own log group ARN. Zero EC2 permissions and zero GitHub App key access. |
 | **Provisioner Lambda** | `sqs:*` (consume/visibility), `ssm:GetParameter` (App PEM), `ssm:PutParameter`/`AddTagsToResource`/`DeleteParameter` (`/runlet/jit/*`), `ec2:RunInstances`/`CreateTags`/`DescribeInstances`/`TerminateInstances`, `iam:PassRole`, Logs | `ec2:RunInstances` requires `aws:RequestTag/runlet:managed = "true"` on instances/volumes and restricts launch templates, subnets, and SG; `ec2:TerminateInstances` requires `ec2:ResourceTag/runlet:managed = "true"`; `iam:PassRole` is pinned to the single runner role ARN with `iam:PassedToService = ec2.amazonaws.com`. |
 | **Reaper Lambda** | `ec2:DescribeInstances`, `ec2:TerminateInstances`, `ssm:GetParametersByPath`, `ssm:DeleteParameter`, Logs | `ec2:TerminateInstances` gated on `ec2:ResourceTag/runlet:managed = "true"`; SSM strictly scoped to `${jit_param_prefix}` and `${jit_param_prefix}/*`. |
-| **Runner EC2 Instance Profile** | `ssm:GetParameter`, `ssm:DeleteParameter` | Scoped to `${jit_param_prefix}/*` **and** ABAC condition `aws:ResourceTag/runlet:owner-userid == "${aws:userid}"`. **Zero `ec2:*` permissions**—runners cannot read sibling tokens or terminate other instances. |
+| **Runner EC2 Instance Profile** | `ssm:GetParameter`, `ssm:DeleteParameter`, `logs:CreateLogStream`, `logs:PutLogEvents` | SSM scoped to `${jit_param_prefix}/*` **and** ABAC condition `aws:ResourceTag/runlet:owner-userid == "${aws:userid}"`; CloudWatch Logs scoped exclusively to `/runlet/${var.name_prefix}-runners:*`. **Zero `ec2:*` permissions**—runners cannot read sibling tokens or terminate other instances. |
 
 ### Secret Hygiene & Network Hardening
 - **No secrets in EC2 User Data:** `generate-jitconfig` payloads never touch EC2 `UserData` (which is exposed via IMDS and CloudTrail). Instead, the JIT config is written to an instance-locked SSM `SecureString` parameter, read once as `root`, written to `0600 /run/runlet/jit` inside a `0700` `runner`-owned `/run/runlet` directory, and deleted from both SSM and `/run/runlet` before starting the job as the unprivileged `runner` user.
@@ -73,14 +75,15 @@ sequenceDiagram
 
 1. **`RunInstances` vs. `StartInstances` (Warm Pool):** Fresh `RunInstances` guarantees clean-room isolation (no stale workspace or credential leakage across jobs) and **$0.00/mo idle EBS cost**, trading ~25–35s boot latency on a pre-baked AMI (or ~90s on stock Ubuntu 24.04 LTS).
 2. **Pre-baked Packer AMI + Stock Ubuntu 24.04 LTS Fallback:** `packer/runner.pkr.hcl` builds both `x86_64` (`t3.medium` default) and `arm64` (`c7g.medium` default) 30 GB AMIs with `actions/runner`, official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, `build-essential`, `python3`, `aws` CLI v2, passwordless `sudo`, `/opt/hostedtoolcache`, and `/etc/environment` (`ImageOS=ubuntu24`, `ImageVersion=24.04`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`), while `scripts/runner-bootstrap.sh` falls back to a SHA-256-verified install on vanilla Ubuntu 24.04 LTS and idempotently runs `configure_runner_env` so the stack deploys immediately without running Packer first.
-3. **Drop-In Pools & Dynamic Label Overrides with Cost Guardrail:** Default pools provide 1-line `runs-on: ubuntu-latest` -> `runs-on: runlet-ubuntu-24.04` (`x86_64`) plus `runlet-ubuntu-24.04-arm64` (`arm64`). Workflows can also request dynamic overrides (`runs-on: [runlet, arch=x64, instance=c7i.large, spot=true]`) bounded by `allowed_instance_types` (`RUNLET_ALLOWED_INSTANCE_TYPES`). Launch templates omit static `credit_specification` so the provisioner can apply `CreditSpecification = "standard"` per launch only when launching burstable `t*` instances without triggering EC2 `InvalidParameterCombination` on `c7i`/`c7g` overrides.
+3. **Drop-In Pools & Dynamic Label Overrides with Cost Guardrail:** Default pools provide 1-line `runs-on: ubuntu-latest` -> `runs-on: runlet-ubuntu-24.04` (`x86_64`) plus `runlet-ubuntu-24.04-arm64` (`arm64`). Workflows can also request dynamic overrides (`runs-on: [runlet, arch=x64, instance=c7i.large, spot=true]`) bounded by `allowed_instance_types` (`RUNLET_ALLOWED_INSTANCE_TYPES`). Launch templates omit static `credit_specification` so ephemeral `t3`/`t4g` instances keep AWS burst credits by default (`t_standard_credits = false`, `RUNLET_T_STANDARD_CREDITS=false`), while opt-in `t_standard_credits = true` applies `CreditSpecification = "standard"` per launch only on burstable `t*` instances without triggering EC2 `InvalidParameterCombination` on `c7i`/`c7g` overrides.
 4. **`generate-jitconfig` vs. Registration Tokens:** Eliminates 60-minute reusable registration tokens and enforces `--ephemeral` behavior and runner labels server-side on GitHub.
 5. **3-Layer Idempotency & Bounded Concurrency:**
    - GitHub enforces a 10s webhook timeout with no auto-retries, so `webhook` immediately validates HMAC-SHA256 and returns `202` after enqueuing to SQS FIFO.
-   - Duplicates are prevented via SQS FIFO `MessageDeduplicationId = job-<id>`, Provisioner's `DescribeInstances` active-job check, and EC2 `ClientToken` per launch attempt.
+   - Duplicates are prevented via SQS FIFO `MessageDeduplicationId = job-<id>-<action>` (`job-<id>-queued` / `job-<id>-completed`, with `MessageGroupId = job-<id>`), Provisioner's `DescribeInstances` active-job check, and EC2 `ClientToken` per launch attempt.
    - Concurrency is capped via `RUNLET_MAX_CONCURRENT_RUNNERS` with `ChangeMessageVisibility` backoff and `ReportBatchItemFailures`. `provisioner_reserved_concurrency` defaults to `-1` (unreserved) for AWS Free Tier accounts with a 5-concurrency limit and can be set `>= provisioner_esm_max_concurrency` on higher-quota accounts to prevent SQS ESM polling throttles from prematurely driving healthy jobs into the DLQ. With `ESM MaximumConcurrency = 2`, simultaneous burst invocations can overshoot `MAX_CONCURRENT_RUNNERS` by at most 1 instance without needing a DynamoDB lock table.
-6. **3-Layer Termination Guarantee:**
-   - `trap shutdown_now EXIT INT TERM` invokes `/usr/sbin/poweroff`, paired with Launch Template `instance_initiated_shutdown_behavior = "terminate"`.
+6. **4-Layer Termination Guarantee & Bootstrap Log Shipping:**
+   - `trap shutdown_now EXIT INT TERM` deletes `/run/runlet`, flushes the last 200 lines of `/var/log/runlet-bootstrap.log` to CloudWatch Logs (`/runlet/runlet-runners`, stream `<instance-id>`), and invokes `/usr/sbin/poweroff`, paired with Launch Template `instance_initiated_shutdown_behavior = "terminate"`.
+   - `webhook` accepts `workflow_job: queued` and `workflow_job: completed` and enqueues both into SQS FIFO with `MessageGroupId = job-<id>` for strict per-job ordering; `provisioner` consumes both and handles `completed` (`terminateCompleted`) by terminating matching active `runlet:managed=true` EC2 instances and best-effort deleting `/runlet/jit/<id>` when a queued or running job is cancelled early.
    - `systemd-run --on-active=${ttl}m /usr/sbin/poweroff` arms an OS-level hard timer at boot.
    - `reaper` Lambda sweeps every 5 minutes via EventBridge Scheduler to terminate any `runlet:managed=true` instance past `runlet:expires-at` or `HardTTL`, and deletes unconsumed `/runlet/jit/*` parameters.
 7. **Public Subnets vs. NAT Gateway:** GitHub Actions control planes require IPv4 connectivity. Launching ephemeral runners in public subnets with outbound-only security groups avoids a ~$32.40/mo idle NAT Gateway while charging ~$0.0008 per 10-minute job for an ephemeral IPv4 address.

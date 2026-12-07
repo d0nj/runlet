@@ -51,6 +51,7 @@ jobs:
       - run: |
           sed -e 's/\${runner_ttl_minutes}/60/g' \
               -e 's/\${jit_param_prefix}/\/runlet\/jit/g' \
+              -e 's/\${runner_log_group}/\/runlet\/runlet-runners/g' \
               -e 's/\${runner_version}/2.338.2/g' \
               -e 's/\${runner_sha256_arm64}/670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945/g' \
               -e 's/\${runner_sha256_x64}/baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40/g' \
