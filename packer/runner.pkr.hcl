@@ -86,6 +86,7 @@ build {
   sources = ["source.amazon-ebs.runner"]
 
   provisioner "shell" {
+    inline_shebang = "/bin/bash"
     environment_vars = [
       "RUNNER_VERSION=${var.runner_version}",
       "RUNNER_ARCH=${local.runner_arch}",
