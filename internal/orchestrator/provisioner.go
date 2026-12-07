@@ -20,11 +20,13 @@ import (
 type ProvisionOutcome string
 
 const (
-	OutcomeLaunched         ProvisionOutcome = "launched"
-	OutcomeSkippedDuplicate ProvisionOutcome = "skipped_duplicate"
-	OutcomeSkippedNotQueued ProvisionOutcome = "skipped_not_queued"
-	OutcomeSkippedUnknownPool ProvisionOutcome = "skipped_unknown_pool"
-	OutcomeDeferredCapacity ProvisionOutcome = "deferred_capacity"
+	OutcomeLaunched                  ProvisionOutcome = "launched"
+	OutcomeSkippedDuplicate          ProvisionOutcome = "skipped_duplicate"
+	OutcomeSkippedNotQueued          ProvisionOutcome = "skipped_not_queued"
+	OutcomeSkippedUnknownPool        ProvisionOutcome = "skipped_unknown_pool"
+	OutcomeSkippedDisallowedInstance ProvisionOutcome = "skipped_disallowed_instance"
+	OutcomeSkippedArchMismatch       ProvisionOutcome = "skipped_arch_mismatch"
+	OutcomeDeferredCapacity          ProvisionOutcome = "deferred_capacity"
 )
 
 type GitHubService interface {
@@ -92,10 +94,30 @@ func (p *Provisioner) Provision(ctx context.Context, messageID, receiptHandle st
 		return ProvisionResult{}, errors.New("job request is nil")
 	}
 
-	launchTemplateID, ok := p.lookupTemplate(job.Pool)
+	launchTemplateID, ok := lookupPoolValue(p.cfg.PoolTemplates, job.Pool)
 	if !ok {
 		p.logger.Warn("unknown runner pool", "pool", job.Pool, "job_id", job.JobID)
 		return ProvisionResult{Outcome: OutcomeSkippedUnknownPool}, nil
+	}
+
+	effectiveInstanceType := job.InstanceType
+	if effectiveInstanceType != "" {
+		if !p.isAllowedInstanceType(effectiveInstanceType) {
+			p.logger.Warn("disallowed runner instance type", "pool", job.Pool, "instance_type", effectiveInstanceType, "job_id", job.JobID)
+			return ProvisionResult{Outcome: OutcomeSkippedDisallowedInstance}, nil
+		}
+		if isARMInstanceType(effectiveInstanceType) != isARMPool(job.Pool, p.cfg.PoolInstanceTypes) {
+			p.logger.Warn("runner instance type architecture mismatch", "pool", job.Pool, "instance_type", effectiveInstanceType, "job_id", job.JobID)
+			return ProvisionResult{Outcome: OutcomeSkippedArchMismatch}, nil
+		}
+	} else {
+		effectiveInstanceType, _ = lookupPoolValue(p.cfg.PoolInstanceTypes, job.Pool)
+	}
+
+	standardCPUCredits := strings.HasPrefix(strings.ToLower(effectiveInstanceType), "t")
+	effectiveSpot := p.cfg.EnableSpot
+	if job.Spot != nil {
+		effectiveSpot = *job.Spot
 	}
 
 	active, err := p.ec2.ListManagedInstances(ctx)
@@ -136,7 +158,7 @@ func (p *Provisioner) Provision(ctx context.Context, messageID, receiptHandle st
 	}
 
 	expiresAt := p.now().UTC().Add(p.cfg.RunnerTTL)
-	instanceID, capacityExhausted, err := p.launchWithFallback(ctx, messageID, launchTemplateID, job, expiresAt)
+	instanceID, capacityExhausted, err := p.launchWithFallback(ctx, messageID, launchTemplateID, job, expiresAt, standardCPUCredits, effectiveSpot)
 	if err != nil {
 		return ProvisionResult{Retry: true}, err
 	}
@@ -179,16 +201,47 @@ func (p *Provisioner) Provision(ctx context.Context, messageID, receiptHandle st
 	}, nil
 }
 
-func (p *Provisioner) lookupTemplate(pool string) (string, bool) {
-	if id, ok := p.cfg.PoolTemplates[pool]; ok {
-		return id, true
+func lookupPoolValue(values map[string]string, pool string) (string, bool) {
+	if val, ok := values[pool]; ok {
+		return val, true
 	}
-	for k, id := range p.cfg.PoolTemplates {
+	for k, val := range values {
 		if strings.EqualFold(k, pool) {
-			return id, true
+			return val, true
 		}
 	}
 	return "", false
+}
+
+func (p *Provisioner) isAllowedInstanceType(instanceType string) bool {
+	for _, allowed := range p.cfg.AllowedInstanceTypes {
+		if strings.EqualFold(strings.TrimSpace(allowed), instanceType) {
+			return true
+		}
+	}
+	return false
+}
+
+func isARMPool(pool string, poolInstanceTypes map[string]string) bool {
+	if instType, ok := lookupPoolValue(poolInstanceTypes, pool); ok {
+		return isARMInstanceType(instType)
+	}
+	return strings.HasSuffix(strings.ToLower(pool), "-arm64")
+}
+
+func isARMInstanceType(instanceType string) bool {
+	family, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(instanceType)), ".")
+	switch family {
+	case "a1", "t4g", "im4gn", "is4gen", "x2gd", "hpc7g":
+		return true
+	}
+	if len(family) >= 3 &&
+		(family[0] == 'c' || family[0] == 'm' || family[0] == 'r') &&
+		family[1] >= '6' && family[1] <= '9' &&
+		family[2] == 'g' {
+		return true
+	}
+	return false
 }
 
 func (p *Provisioner) launchWithFallback(
@@ -197,6 +250,8 @@ func (p *Provisioner) launchWithFallback(
 	launchTemplateID string,
 	job *webhook.JobRequest,
 	expiresAt time.Time,
+	standardCPUCredits bool,
+	effectiveSpot bool,
 ) (string, bool, error) {
 	type attempt struct {
 		spot bool
@@ -204,7 +259,7 @@ func (p *Provisioner) launchWithFallback(
 	}
 
 	attempts := make([]attempt, 0, 2)
-	if p.cfg.EnableSpot {
+	if effectiveSpot {
 		attempts = append(attempts, attempt{spot: true, mode: "s"})
 	}
 	attempts = append(attempts, attempt{spot: false, mode: "o"})
@@ -213,14 +268,16 @@ func (p *Provisioner) launchWithFallback(
 	for _, a := range attempts {
 		for idx, subnetID := range p.cfg.SubnetIDs {
 			instanceID, err := p.ec2.LaunchInstance(ctx, awsclient.LaunchParams{
-				LaunchTemplateID: launchTemplateID,
-				SubnetID:         subnetID,
-				ClientToken:      buildClientToken(messageID, a.mode, idx),
-				JobID:            job.JobID,
-				Pool:             job.Pool,
-				Repo:             repoSlug,
-				ExpiresAt:        expiresAt,
-				Spot:             a.spot,
+				LaunchTemplateID:   launchTemplateID,
+				SubnetID:           subnetID,
+				ClientToken:        buildClientToken(messageID, a.mode, idx),
+				JobID:              job.JobID,
+				Pool:               job.Pool,
+				Repo:               repoSlug,
+				ExpiresAt:          expiresAt,
+				Spot:               a.spot,
+				InstanceType:       job.InstanceType,
+				StandardCPUCredits: standardCPUCredits,
 			})
 			if err == nil {
 				return instanceID, false, nil

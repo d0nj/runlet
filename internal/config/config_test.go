@@ -31,7 +31,7 @@ func TestLoadWebhook(t *testing.T) {
 		if cfg.QueueURL != "https://sqs.us-east-1.amazonaws.com/123456789012/runlet.fifo" {
 			t.Fatalf("unexpected queue URL: %q", cfg.QueueURL)
 		}
-		wantLabels := []string{"runlet-arm64"}
+		wantLabels := []string{"runlet-ubuntu-24.04", "runlet-ubuntu-24.04-arm64"}
 		if !reflect.DeepEqual(cfg.PoolLabels, wantLabels) {
 			t.Fatalf("got labels %v, want %v", cfg.PoolLabels, wantLabels)
 		}
@@ -142,6 +142,12 @@ func TestLoadProvisioner(t *testing.T) {
 		if !reflect.DeepEqual(cfg.PoolTemplates, wantTemplates) {
 			t.Fatalf("got templates %v, want %v", cfg.PoolTemplates, wantTemplates)
 		}
+		if len(cfg.PoolInstanceTypes) != 0 {
+			t.Fatalf("expected empty PoolInstanceTypes by default, got %v", cfg.PoolInstanceTypes)
+		}
+		if len(cfg.AllowedInstanceTypes) != 0 {
+			t.Fatalf("expected empty AllowedInstanceTypes by default, got %v", cfg.AllowedInstanceTypes)
+		}
 	})
 
 	t.Run("explicit overrides", func(t *testing.T) {
@@ -150,6 +156,8 @@ func TestLoadProvisioner(t *testing.T) {
 		t.Setenv("RUNLET_RUNNER_SCOPE", "org")
 		t.Setenv("RUNLET_RUNNER_GROUP_ID", "42")
 		t.Setenv("RUNLET_POOL_TEMPLATES", "runlet-arm64=lt-111, runlet-large=lt-222")
+		t.Setenv("RUNLET_POOL_INSTANCE_TYPES", "runlet-arm64=t4g.medium, runlet-large=c7g.xlarge")
+		t.Setenv("RUNLET_ALLOWED_INSTANCE_TYPES", "t4g.medium, c7g.xlarge , m7g.large")
 		t.Setenv("RUNLET_MAX_CONCURRENT_RUNNERS", "10")
 		t.Setenv("RUNLET_RUNNER_TTL_MINUTES", "120")
 		t.Setenv("RUNLET_JIT_PARAM_PREFIX", "/custom/jit")
@@ -183,6 +191,34 @@ func TestLoadProvisioner(t *testing.T) {
 		if !reflect.DeepEqual(cfg.PoolTemplates, wantTemplates) {
 			t.Fatalf("got templates %v, want %v", cfg.PoolTemplates, wantTemplates)
 		}
+		wantInstanceTypes := map[string]string{
+			"runlet-arm64": "t4g.medium",
+			"runlet-large": "c7g.xlarge",
+		}
+		if !reflect.DeepEqual(cfg.PoolInstanceTypes, wantInstanceTypes) {
+			t.Fatalf("got instance types %v, want %v", cfg.PoolInstanceTypes, wantInstanceTypes)
+		}
+		wantAllowed := []string{"t4g.medium", "c7g.xlarge", "m7g.large"}
+		if !reflect.DeepEqual(cfg.AllowedInstanceTypes, wantAllowed) {
+			t.Fatalf("got allowed instance types %v, want %v", cfg.AllowedInstanceTypes, wantAllowed)
+		}
+	})
+
+	t.Run("whitespace optional instance fields treated as empty", func(t *testing.T) {
+		setValidProvisionerEnv(t)
+		t.Setenv("RUNLET_POOL_INSTANCE_TYPES", "   ")
+		t.Setenv("RUNLET_ALLOWED_INSTANCE_TYPES", "   ")
+
+		cfg, err := LoadProvisioner()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.PoolInstanceTypes == nil || len(cfg.PoolInstanceTypes) != 0 {
+			t.Fatalf("expected empty non-nil PoolInstanceTypes, got %#v", cfg.PoolInstanceTypes)
+		}
+		if cfg.AllowedInstanceTypes != nil {
+			t.Fatalf("expected nil AllowedInstanceTypes, got %#v", cfg.AllowedInstanceTypes)
+		}
 	})
 
 	invalidCases := []struct {
@@ -199,6 +235,12 @@ func TestLoadProvisioner(t *testing.T) {
 		{"malformed pool template", "RUNLET_POOL_TEMPLATES", "runlet-arm64"},
 		{"empty pool template value", "RUNLET_POOL_TEMPLATES", "runlet-arm64="},
 		{"duplicate pool template", "RUNLET_POOL_TEMPLATES", "runlet-arm64=lt-1,RUNLET-ARM64=lt-2"},
+		{"malformed pool instance type", "RUNLET_POOL_INSTANCE_TYPES", "runlet-arm64"},
+		{"empty pool instance type key", "RUNLET_POOL_INSTANCE_TYPES", "=t4g.medium"},
+		{"empty pool instance type value", "RUNLET_POOL_INSTANCE_TYPES", "runlet-arm64="},
+		{"trailing comma in pool instance types", "RUNLET_POOL_INSTANCE_TYPES", "runlet-arm64=t4g.medium,"},
+		{"duplicate pool instance type", "RUNLET_POOL_INSTANCE_TYPES", "runlet-arm64=t4g.medium,RUNLET-ARM64=c7g.large"},
+		{"empty allowed instance type entry", "RUNLET_ALLOWED_INSTANCE_TYPES", "t4g.medium, "},
 		{"empty subnet entry", "RUNLET_SUBNET_IDS", "subnet-1, "},
 		{"zero max runners", "RUNLET_MAX_CONCURRENT_RUNNERS", "0"},
 		{"ttl too low", "RUNLET_RUNNER_TTL_MINUTES", "4"},

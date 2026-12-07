@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -34,14 +35,16 @@ type ManagedInstance struct {
 }
 
 type LaunchParams struct {
-	LaunchTemplateID string
-	SubnetID         string
-	ClientToken      string
-	JobID            int64
-	Pool             string
-	Repo             string
-	ExpiresAt        time.Time
-	Spot             bool
+	LaunchTemplateID   string
+	SubnetID           string
+	ClientToken        string
+	JobID              int64
+	Pool               string
+	Repo               string
+	ExpiresAt          time.Time
+	Spot               bool
+	InstanceType       string
+	StandardCPUCredits bool
 }
 
 type EC2Client struct {
@@ -83,6 +86,19 @@ func (c *EC2Client) ListManagedInstances(ctx context.Context) ([]ManagedInstance
 }
 
 func (c *EC2Client) LaunchInstance(ctx context.Context, p LaunchParams) (string, error) {
+	input := buildRunInstancesInput(p)
+
+	out, err := c.client.RunInstances(ctx, input)
+	if err != nil {
+		return "", err
+	}
+	if len(out.Instances) == 0 || aws.ToString(out.Instances[0].InstanceId) == "" {
+		return "", errors.New("ec2 RunInstances returned no instance ID")
+	}
+	return aws.ToString(out.Instances[0].InstanceId), nil
+}
+
+func buildRunInstancesInput(p LaunchParams) *ec2.RunInstancesInput {
 	tags := buildRunnerTags(p)
 	input := &ec2.RunInstancesInput{
 		MinCount:    aws.Int32(1),
@@ -105,6 +121,16 @@ func (c *EC2Client) LaunchInstance(ctx context.Context, p LaunchParams) (string,
 		},
 	}
 
+	if trimmedType := strings.TrimSpace(p.InstanceType); trimmedType != "" {
+		input.InstanceType = ec2types.InstanceType(trimmedType)
+	}
+
+	if p.StandardCPUCredits {
+		input.CreditSpecification = &ec2types.CreditSpecificationRequest{
+			CpuCredits: aws.String("standard"),
+		}
+	}
+
 	if p.Spot {
 		input.InstanceMarketOptions = &ec2types.InstanceMarketOptionsRequest{
 			MarketType: ec2types.MarketTypeSpot,
@@ -115,14 +141,7 @@ func (c *EC2Client) LaunchInstance(ctx context.Context, p LaunchParams) (string,
 		}
 	}
 
-	out, err := c.client.RunInstances(ctx, input)
-	if err != nil {
-		return "", err
-	}
-	if len(out.Instances) == 0 || aws.ToString(out.Instances[0].InstanceId) == "" {
-		return "", errors.New("ec2 RunInstances returned no instance ID")
-	}
-	return aws.ToString(out.Instances[0].InstanceId), nil
+	return input
 }
 
 func (c *EC2Client) TerminateInstances(ctx context.Context, instanceIDs []string) error {

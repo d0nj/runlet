@@ -91,3 +91,54 @@ func TestParseManagedInstance(t *testing.T) {
 		t.Fatalf("unexpected launch time: %v", got.LaunchTime)
 	}
 }
+
+func TestBuildRunInstancesInput(t *testing.T) {
+	base := LaunchParams{
+		LaunchTemplateID: "lt-123",
+		SubnetID:         "subnet-1",
+		ClientToken:      "tok-1",
+		JobID:            42,
+		Pool:             "runlet-ubuntu-24.04-arm64",
+		Repo:             "d0nj/runlet",
+		ExpiresAt:        time.Unix(1700003600, 0).UTC(),
+	}
+
+	t.Run("defaults omit instance type, credit spec, and spot", func(t *testing.T) {
+		input := buildRunInstancesInput(base)
+		if input.InstanceType != "" {
+			t.Fatalf("expected empty InstanceType, got %q", input.InstanceType)
+		}
+		if input.CreditSpecification != nil {
+			t.Fatalf("expected nil CreditSpecification, got %+v", input.CreditSpecification)
+		}
+		if input.InstanceMarketOptions != nil {
+			t.Fatalf("expected nil InstanceMarketOptions, got %+v", input.InstanceMarketOptions)
+		}
+	})
+
+	t.Run("whitespace instance type ignored", func(t *testing.T) {
+		p := base
+		p.InstanceType = "   "
+		input := buildRunInstancesInput(p)
+		if input.InstanceType != "" {
+			t.Fatalf("expected empty InstanceType, got %q", input.InstanceType)
+		}
+	})
+
+	t.Run("sets instance type, standard cpu credits, and spot", func(t *testing.T) {
+		p := base
+		p.InstanceType = "t4g.medium"
+		p.StandardCPUCredits = true
+		p.Spot = true
+		input := buildRunInstancesInput(p)
+		if input.InstanceType != ec2types.InstanceType("t4g.medium") {
+			t.Fatalf("got InstanceType %q, want t4g.medium", input.InstanceType)
+		}
+		if input.CreditSpecification == nil || aws.ToString(input.CreditSpecification.CpuCredits) != "standard" {
+			t.Fatalf("unexpected CreditSpecification: %+v", input.CreditSpecification)
+		}
+		if input.InstanceMarketOptions == nil || input.InstanceMarketOptions.MarketType != ec2types.MarketTypeSpot {
+			t.Fatalf("unexpected InstanceMarketOptions: %+v", input.InstanceMarketOptions)
+		}
+	})
+}

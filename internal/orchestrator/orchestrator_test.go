@@ -419,3 +419,269 @@ func TestReaperSweep(t *testing.T) {
 		}
 	})
 }
+
+func TestProvisionerInstanceGuardrailsAndOverrides(t *testing.T) {
+	newHappyGitHub := func() *fakeGitHub {
+		return &fakeGitHub{
+			token:     "ghs_tok",
+			jobStatus: github.JobStatus{ID: 5001, Status: "queued"},
+			jitConfig: github.JITConfig{RunnerID: 88, RunnerName: "runlet-i-0123456789abcdef0", EncodedConfig: "jit-blob"},
+		}
+	}
+	boolPtr := func(v bool) *bool {
+		return &v
+	}
+
+	t.Run("empty allowlist denies dynamic instance override by default", func(t *testing.T) {
+		cfg := testProvisionerConfig()
+		job := testJobRequest()
+		job.InstanceType = "t4g.medium"
+
+		ec2 := &fakeEC2{}
+		p := NewProvisioner(cfg, &fakeGitHub{}, ec2, &fakeSSM{}, &fakeSQS{}, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "r", job)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Outcome != OutcomeSkippedDisallowedInstance || res.Retry || len(ec2.launchCalls) != 0 {
+			t.Fatalf("got res=%+v launches=%d", res, len(ec2.launchCalls))
+		}
+	})
+
+	t.Run("disallowed instance type skipped without retry", func(t *testing.T) {
+		cfg := testProvisionerConfig()
+		cfg.AllowedInstanceTypes = []string{"t4g.medium", "c7g.large"}
+		job := testJobRequest()
+		job.InstanceType = "c7g.8xlarge"
+
+		ec2 := &fakeEC2{}
+		p := NewProvisioner(cfg, &fakeGitHub{}, ec2, &fakeSSM{}, &fakeSQS{}, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "r", job)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Outcome != OutcomeSkippedDisallowedInstance || res.Retry || len(ec2.launchCalls) != 0 {
+			t.Fatalf("got res=%+v launches=%d", res, len(ec2.launchCalls))
+		}
+	})
+
+	t.Run("arch mismatch on arm64 pool with x64 instance", func(t *testing.T) {
+		cfg := testProvisionerConfig()
+		cfg.AllowedInstanceTypes = []string{"t3.medium", "c6i.large"}
+		job := testJobRequest()
+		job.Pool = "runlet-arm64"
+		job.InstanceType = "c6i.large"
+
+		ec2 := &fakeEC2{}
+		p := NewProvisioner(cfg, &fakeGitHub{}, ec2, &fakeSSM{}, &fakeSQS{}, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "r", job)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Outcome != OutcomeSkippedArchMismatch || res.Retry || len(ec2.launchCalls) != 0 {
+			t.Fatalf("got res=%+v launches=%d", res, len(ec2.launchCalls))
+		}
+	})
+
+	t.Run("arch mismatch on x64 pool with arm64 instance", func(t *testing.T) {
+		cfg := testProvisionerConfig()
+		cfg.PoolTemplates = map[string]string{"runlet-ubuntu-24.04": "lt-x64"}
+		cfg.AllowedInstanceTypes = []string{"c7g.large"}
+		job := testJobRequest()
+		job.Pool = "runlet-ubuntu-24.04"
+		job.InstanceType = "c7g.large"
+
+		ec2 := &fakeEC2{}
+		p := NewProvisioner(cfg, &fakeGitHub{}, ec2, &fakeSSM{}, &fakeSQS{}, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "r", job)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Outcome != OutcomeSkippedArchMismatch || res.Retry || len(ec2.launchCalls) != 0 {
+			t.Fatalf("got res=%+v launches=%d", res, len(ec2.launchCalls))
+		}
+	})
+
+	t.Run("pool instance types determines custom pool architecture", func(t *testing.T) {
+		cfg := testProvisionerConfig()
+		cfg.PoolTemplates = map[string]string{"runlet-graviton": "lt-grav"}
+		cfg.PoolInstanceTypes = map[string]string{"runlet-graviton": "c7g.large"}
+		cfg.AllowedInstanceTypes = []string{"c6i.large", "m7g.xlarge"}
+
+		jobBad := testJobRequest()
+		jobBad.Pool = "runlet-graviton"
+		jobBad.InstanceType = "c6i.large"
+
+		p := NewProvisioner(cfg, newHappyGitHub(), &fakeEC2{}, &fakeSSM{}, &fakeSQS{}, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "r", jobBad)
+		if err != nil || res.Outcome != OutcomeSkippedArchMismatch {
+			t.Fatalf("expected arch mismatch, got res=%+v err=%v", res, err)
+		}
+
+		jobGood := testJobRequest()
+		jobGood.Pool = "runlet-graviton"
+		jobGood.InstanceType = "m7g.xlarge"
+
+		ec2 := &fakeEC2{}
+		p2 := NewProvisioner(cfg, newHappyGitHub(), ec2, &fakeSSM{}, &fakeSQS{}, discardLogger())
+		res, err = p2.Provision(context.Background(), "m", "r", jobGood)
+		if err != nil || res.Outcome != OutcomeLaunched {
+			t.Fatalf("expected launched, got res=%+v err=%v", res, err)
+		}
+		if len(ec2.launchCalls) != 1 || ec2.launchCalls[0].InstanceType != "m7g.xlarge" || ec2.launchCalls[0].StandardCPUCredits {
+			t.Fatalf("unexpected launch call: %+v", ec2.launchCalls)
+		}
+	})
+
+	t.Run("allowed instance override sets standard cpu credits for t-family only", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			pool         string
+			poolTypes    map[string]string
+			jobInstance  string
+			wantInstance string
+			wantCredits  bool
+		}{
+			{
+				name:         "t4g override enables standard cpu credits",
+				pool:         "runlet-arm64",
+				jobInstance:  "t4g.medium",
+				wantInstance: "t4g.medium",
+				wantCredits:  true,
+			},
+			{
+				name:         "c7g override disables standard cpu credits",
+				pool:         "runlet-arm64",
+				poolTypes:    map[string]string{"runlet-arm64": "t4g.small"},
+				jobInstance:  "c7g.large",
+				wantInstance: "c7g.large",
+				wantCredits:  false,
+			},
+			{
+				name:         "pool default t-family enables standard cpu credits without instance override",
+				pool:         "runlet-arm64",
+				poolTypes:    map[string]string{"RUNLET-ARM64": "t4g.small"},
+				jobInstance:  "",
+				wantInstance: "",
+				wantCredits:  true,
+			},
+			{
+				name:         "pool default c-family disables standard cpu credits without instance override",
+				pool:         "runlet-arm64",
+				poolTypes:    map[string]string{"runlet-arm64": "c7g.large"},
+				jobInstance:  "",
+				wantInstance: "",
+				wantCredits:  false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := testProvisionerConfig()
+				cfg.PoolInstanceTypes = tc.poolTypes
+				cfg.AllowedInstanceTypes = []string{"T4G.MEDIUM", "c7g.large"}
+
+				job := testJobRequest()
+				job.Pool = tc.pool
+				job.InstanceType = tc.jobInstance
+
+				ec2 := &fakeEC2{}
+				p := NewProvisioner(cfg, newHappyGitHub(), ec2, &fakeSSM{}, &fakeSQS{}, discardLogger())
+				res, err := p.Provision(context.Background(), "m", "r", job)
+				if err != nil || res.Outcome != OutcomeLaunched {
+					t.Fatalf("got res=%+v err=%v", res, err)
+				}
+				if len(ec2.launchCalls) != 1 {
+					t.Fatalf("expected 1 launch call, got %d", len(ec2.launchCalls))
+				}
+				call := ec2.launchCalls[0]
+				if call.InstanceType != tc.wantInstance || call.StandardCPUCredits != tc.wantCredits {
+					t.Fatalf("got instance=%q credits=%v, want instance=%q credits=%v",
+						call.InstanceType, call.StandardCPUCredits, tc.wantInstance, tc.wantCredits)
+				}
+			})
+		}
+	})
+
+	t.Run("spot=true overrides EnableSpot=false", func(t *testing.T) {
+		cfg := testProvisionerConfig()
+		cfg.EnableSpot = false
+		job := testJobRequest()
+		job.Spot = boolPtr(true)
+
+		ec2 := &fakeEC2{}
+		p := NewProvisioner(cfg, newHappyGitHub(), ec2, &fakeSSM{}, &fakeSQS{}, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "r", job)
+		if err != nil || res.Outcome != OutcomeLaunched {
+			t.Fatalf("got res=%+v err=%v", res, err)
+		}
+		if len(ec2.launchCalls) != 1 || !ec2.launchCalls[0].Spot {
+			t.Fatalf("expected Spot=true launch call, got %+v", ec2.launchCalls)
+		}
+	})
+
+	t.Run("spot=false overrides EnableSpot=true", func(t *testing.T) {
+		cfg := testProvisionerConfig()
+		cfg.EnableSpot = true
+		job := testJobRequest()
+		job.Spot = boolPtr(false)
+
+		ec2 := &fakeEC2{}
+		p := NewProvisioner(cfg, newHappyGitHub(), ec2, &fakeSSM{}, &fakeSQS{}, discardLogger())
+		res, err := p.Provision(context.Background(), "m", "r", job)
+		if err != nil || res.Outcome != OutcomeLaunched {
+			t.Fatalf("got res=%+v err=%v", res, err)
+		}
+		if len(ec2.launchCalls) != 1 || ec2.launchCalls[0].Spot {
+			t.Fatalf("expected Spot=false launch call, got %+v", ec2.launchCalls)
+		}
+	})
+}
+
+func TestIsARMInstanceType(t *testing.T) {
+	cases := []struct {
+		instanceType string
+		want         bool
+	}{
+		{"a1.medium", true},
+		{"t4g.nano", true},
+		{"c6g.large", true},
+		{"c6gd.xlarge", true},
+		{"c6gn.2xlarge", true},
+		{"c7g.large", true},
+		{"c7gd.large", true},
+		{"c7gn.large", true},
+		{"c8g.large", true},
+		{"c8gd.large", true},
+		{"c8gn.large", true},
+		{"m6g.large", true},
+		{"m6gd.large", true},
+		{"m7g.large", true},
+		{"m7gd.large", true},
+		{"m8g.large", true},
+		{"m8gd.large", true},
+		{"r6g.large", true},
+		{"r6gd.large", true},
+		{"r7g.large", true},
+		{"r7gd.large", true},
+		{"r8g.large", true},
+		{"r8gd.large", true},
+		{"im4gn.large", true},
+		{"is4gen.medium", true},
+		{"x2gd.medium", true},
+		{"hpc7g.4xlarge", true},
+		{"t3.medium", false},
+		{"t3a.small", false},
+		{"c6i.large", false},
+		{"c7a.large", false},
+		{"m6i.large", false},
+		{"r7i.xlarge", false},
+		{"g5g.xlarge", false},
+	}
+
+	for _, tc := range cases {
+		if got := isARMInstanceType(tc.instanceType); got != tc.want {
+			t.Errorf("isARMInstanceType(%q) = %v, want %v", tc.instanceType, got, tc.want)
+		}
+	}
+}

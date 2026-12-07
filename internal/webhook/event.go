@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -14,8 +16,9 @@ const (
 )
 
 var (
-	ErrAmbiguousPool  = errors.New("workflow job matches multiple runner pools")
-	ErrInvalidPayload = errors.New("invalid webhook payload")
+	ErrAmbiguousPool    = errors.New("workflow job matches multiple runner pools")
+	ErrInvalidPayload   = errors.New("invalid webhook payload")
+	instanceTypePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*\.[a-z0-9]+$`)
 )
 
 type WorkflowJobEvent struct {
@@ -54,6 +57,8 @@ type JobRequest struct {
 	RunID          int64    `json:"run_id"`
 	JobName        string   `json:"job_name"`
 	Pool           string   `json:"pool"`
+	InstanceType   string   `json:"instance_type,omitempty"`
+	Spot           *bool    `json:"spot,omitempty"`
 	Labels         []string `json:"labels"`
 }
 
@@ -79,7 +84,7 @@ func ParseWorkflowJob(eventType, deliveryID string, body []byte, poolLabels []st
 		return nil, "ignored action: " + event.Action, nil
 	}
 
-	pool, matched, err := matchPool(event.WorkflowJob.Labels, poolLabels)
+	parsed, matched, err := resolveJobLabels(event.WorkflowJob.Labels, poolLabels)
 	if err != nil {
 		return nil, "", err
 	}
@@ -99,12 +104,20 @@ func ParseWorkflowJob(eventType, deliveryID string, body []byte, poolLabels []st
 		JobID:          event.WorkflowJob.ID,
 		RunID:          event.WorkflowJob.RunID,
 		JobName:        event.WorkflowJob.Name,
-		Pool:           pool,
+		Pool:           parsed.pool,
+		InstanceType:   parsed.instanceType,
+		Spot:           parsed.spot,
 		Labels:         slices.Clone(event.WorkflowJob.Labels),
 	}, "", nil
 }
 
-func matchPool(jobLabels, poolLabels []string) (string, bool, error) {
+type parsedLabels struct {
+	pool         string
+	instanceType string
+	spot         *bool
+}
+
+func resolveJobLabels(jobLabels, poolLabels []string) (parsedLabels, bool, error) {
 	canonicalByLower := make(map[string]string, len(poolLabels))
 	for _, pool := range poolLabels {
 		canonicalByLower[strings.ToLower(pool)] = pool
@@ -112,8 +125,17 @@ func matchPool(jobLabels, poolLabels []string) (string, bool, error) {
 
 	matched := make(map[string]struct{}, 1)
 	var selectedPool string
+	hasRunlet := false
 	for _, label := range jobLabels {
-		canonical, ok := canonicalByLower[strings.ToLower(strings.TrimSpace(label))]
+		trimmed := strings.TrimSpace(label)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if lower == "runlet" {
+			hasRunlet = true
+		}
+		canonical, ok := canonicalByLower[lower]
 		if !ok {
 			continue
 		}
@@ -125,12 +147,100 @@ func matchPool(jobLabels, poolLabels []string) (string, bool, error) {
 	}
 
 	if len(matched) > 1 {
-		return "", false, ErrAmbiguousPool
+		return parsedLabels{}, false, ErrAmbiguousPool
 	}
-	if len(matched) == 0 {
-		return "", false, nil
+	if len(matched) == 0 && !hasRunlet {
+		return parsedLabels{}, false, nil
 	}
-	return selectedPool, true, nil
+
+	var arch string
+	var instanceType string
+	var spot *bool
+	for _, label := range jobLabels {
+		trimmed := strings.TrimSpace(label)
+		key, val, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		cleanVal := strings.TrimSpace(val)
+		switch lowerKey {
+		case "arch":
+			normArch, valid := normalizeArch(cleanVal)
+			if !valid {
+				return parsedLabels{}, false, fmt.Errorf("%w: unknown arch %q", ErrInvalidPayload, cleanVal)
+			}
+			if arch != "" && arch != normArch {
+				return parsedLabels{}, false, fmt.Errorf("%w: conflicting arch labels %q and %q", ErrInvalidPayload, arch, normArch)
+			}
+			arch = normArch
+		case "instance":
+			inst := strings.ToLower(cleanVal)
+			if !instanceTypePattern.MatchString(inst) {
+				return parsedLabels{}, false, fmt.Errorf("%w: invalid instance type %q", ErrInvalidPayload, cleanVal)
+			}
+			if instanceType != "" && instanceType != inst {
+				return parsedLabels{}, false, fmt.Errorf("%w: conflicting instance labels %q and %q", ErrInvalidPayload, instanceType, inst)
+			}
+			instanceType = inst
+		case "spot":
+			parsedSpot, err := strconv.ParseBool(cleanVal)
+			if err != nil {
+				return parsedLabels{}, false, fmt.Errorf("%w: invalid spot value %q", ErrInvalidPayload, cleanVal)
+			}
+			if spot != nil && *spot != parsedSpot {
+				return parsedLabels{}, false, fmt.Errorf("%w: conflicting spot labels", ErrInvalidPayload)
+			}
+			if spot == nil {
+				spotCopy := parsedSpot
+				spot = &spotCopy
+			}
+		}
+	}
+
+	if len(matched) == 1 {
+		if arch != "" && isARMPoolLabel(selectedPool) != (arch == "arm64") {
+			return parsedLabels{}, false, fmt.Errorf("%w: pool %q incompatible with arch %q", ErrInvalidPayload, selectedPool, arch)
+		}
+		return parsedLabels{
+			pool:         selectedPool,
+			instanceType: instanceType,
+			spot:         spot,
+		}, true, nil
+	}
+
+	wantARM := arch == "arm64"
+	resolvedPool := ""
+	for _, pool := range poolLabels {
+		if isARMPoolLabel(pool) == wantARM {
+			resolvedPool = pool
+			break
+		}
+	}
+	if resolvedPool == "" {
+		return parsedLabels{}, false, nil
+	}
+
+	return parsedLabels{
+		pool:         resolvedPool,
+		instanceType: instanceType,
+		spot:         spot,
+	}, true, nil
+}
+
+func normalizeArch(raw string) (string, bool) {
+	switch strings.ToLower(raw) {
+	case "x64", "amd64", "x86_64":
+		return "x64", true
+	case "arm64", "aarch64":
+		return "arm64", true
+	default:
+		return "", false
+	}
+}
+
+func isARMPoolLabel(pool string) bool {
+	return strings.HasSuffix(strings.ToLower(pool), "-arm64")
 }
 
 func validateEvent(event WorkflowJobEvent) error {

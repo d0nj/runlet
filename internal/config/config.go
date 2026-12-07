@@ -22,6 +22,8 @@ type ProvisionerConfig struct {
 	RunnerGroupID        int64
 	RunnerRoleUniqueID   string
 	PoolTemplates        map[string]string
+	PoolInstanceTypes    map[string]string
+	AllowedInstanceTypes []string
 	SubnetIDs            []string
 	MaxConcurrentRunners int
 	RunnerTTL            time.Duration
@@ -49,7 +51,7 @@ func LoadWebhook() (WebhookConfig, error) {
 		return WebhookConfig{}, err
 	}
 
-	rawLabels := optionalEnv("RUNLET_POOL_LABELS", "runlet-arm64")
+	rawLabels := optionalEnv("RUNLET_POOL_LABELS", "runlet-ubuntu-24.04,runlet-ubuntu-24.04-arm64")
 	poolLabels, err := parsePoolLabels(rawLabels)
 	if err != nil {
 		return WebhookConfig{}, err
@@ -98,6 +100,16 @@ func LoadProvisioner() (ProvisionerConfig, error) {
 		return ProvisionerConfig{}, err
 	}
 	poolTemplates, err := parsePoolTemplates(rawTemplates)
+	if err != nil {
+		return ProvisionerConfig{}, err
+	}
+
+	poolInstanceTypes, err := parsePoolInstanceTypes()
+	if err != nil {
+		return ProvisionerConfig{}, err
+	}
+
+	allowedInstanceTypes, err := parseOptionalCSVList("RUNLET_ALLOWED_INSTANCE_TYPES")
 	if err != nil {
 		return ProvisionerConfig{}, err
 	}
@@ -154,6 +166,8 @@ func LoadProvisioner() (ProvisionerConfig, error) {
 		RunnerGroupID:         runnerGroupID,
 		RunnerRoleUniqueID:    roleUniqueID,
 		PoolTemplates:         poolTemplates,
+		PoolInstanceTypes:     poolInstanceTypes,
+		AllowedInstanceTypes:  allowedInstanceTypes,
 		SubnetIDs:             subnetIDs,
 		MaxConcurrentRunners:  maxRunners,
 		RunnerTTL:             time.Duration(runnerTTLMinutes) * time.Minute,
@@ -275,6 +289,15 @@ func parseCSVList(name, raw string) ([]string, error) {
 	return items, nil
 }
 
+func parseOptionalCSVList(name string) ([]string, error) {
+	val, ok := os.LookupEnv(name)
+	trimmed := strings.TrimSpace(val)
+	if !ok || trimmed == "" {
+		return nil, nil
+	}
+	return parseCSVList(name, trimmed)
+}
+
 func parsePoolLabels(raw string) ([]string, error) {
 	parts := strings.Split(raw, ",")
 	labels := make([]string, 0, len(parts))
@@ -298,30 +321,47 @@ func parsePoolLabels(raw string) ([]string, error) {
 }
 
 func parsePoolTemplates(raw string) (map[string]string, error) {
-	pairs := strings.Split(raw, ",")
-	templates := make(map[string]string, len(pairs))
-	seenLower := make(map[string]struct{}, len(pairs))
-	for _, pair := range pairs {
-		pool, templateID, ok := strings.Cut(pair, "=")
-		if !ok {
-			return nil, fmt.Errorf("RUNLET_POOL_TEMPLATES entry %q must be pool=launchTemplateID", strings.TrimSpace(pair))
-		}
-		cleanPool := strings.TrimSpace(pool)
-		cleanTemplateID := strings.TrimSpace(templateID)
-		if cleanPool == "" || cleanTemplateID == "" {
-			return nil, fmt.Errorf("RUNLET_POOL_TEMPLATES contains an empty pool or template ID")
-		}
-		lowerPool := strings.ToLower(cleanPool)
-		if _, exists := seenLower[lowerPool]; exists {
-			return nil, fmt.Errorf("RUNLET_POOL_TEMPLATES contains duplicate pool %q", cleanPool)
-		}
-		seenLower[lowerPool] = struct{}{}
-		templates[cleanPool] = cleanTemplateID
+	templates, err := parseKeyValueMap("RUNLET_POOL_TEMPLATES", "pool=launchTemplateID", raw)
+	if err != nil {
+		return nil, err
 	}
 	if len(templates) == 0 {
 		return nil, fmt.Errorf("RUNLET_POOL_TEMPLATES must contain at least one mapping")
 	}
 	return templates, nil
+}
+
+func parsePoolInstanceTypes() (map[string]string, error) {
+	val, ok := os.LookupEnv("RUNLET_POOL_INSTANCE_TYPES")
+	trimmed := strings.TrimSpace(val)
+	if !ok || trimmed == "" {
+		return map[string]string{}, nil
+	}
+	return parseKeyValueMap("RUNLET_POOL_INSTANCE_TYPES", "pool=instanceType", trimmed)
+}
+
+func parseKeyValueMap(name, usage, raw string) (map[string]string, error) {
+	pairs := strings.Split(raw, ",")
+	result := make(map[string]string, len(pairs))
+	seenLower := make(map[string]struct{}, len(pairs))
+	for _, pair := range pairs {
+		key, val, ok := strings.Cut(pair, "=")
+		if !ok {
+			return nil, fmt.Errorf("%s entry %q must be %s", name, strings.TrimSpace(pair), usage)
+		}
+		cleanKey := strings.TrimSpace(key)
+		cleanVal := strings.TrimSpace(val)
+		if cleanKey == "" || cleanVal == "" {
+			return nil, fmt.Errorf("%s contains an empty key or value", name)
+		}
+		lowerKey := strings.ToLower(cleanKey)
+		if _, exists := seenLower[lowerKey]; exists {
+			return nil, fmt.Errorf("%s contains duplicate key %q", name, cleanKey)
+		}
+		seenLower[lowerKey] = struct{}{}
+		result[cleanKey] = cleanVal
+	}
+	return result, nil
 }
 
 func parseJITPrefix(raw string) (string, error) {

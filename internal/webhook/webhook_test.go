@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -274,6 +275,268 @@ func TestParseWorkflowJob(t *testing.T) {
 	for _, tc := range errorCases {
 		t.Run(tc.name, func(t *testing.T) {
 			req, _, err := ParseWorkflowJob(EventWorkflowJob, "d", []byte(tc.body), pools)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got err %v, want %v", err, tc.wantErr)
+			}
+			if req != nil {
+				t.Fatalf("expected nil request, got %+v", req)
+			}
+		})
+	}
+}
+
+func TestParseWorkflowJobDynamicLabels(t *testing.T) {
+	defaultPools := []string{"runlet-ubuntu-24.04", "runlet-ubuntu-24.04-arm64"}
+
+	makeBody := func(labels []string) []byte {
+		payload := map[string]any{
+			"action": "queued",
+			"workflow_job": map[string]any{
+				"id":     501,
+				"run_id": 88,
+				"name":   "dynamic-job",
+				"labels": labels,
+			},
+			"repository": map[string]any{
+				"name":  "runlet",
+				"owner": map[string]any{"login": "d0nj"},
+			},
+			"installation": map[string]any{"id": 99},
+		}
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal test payload: %v", err)
+		}
+		return b
+	}
+
+	boolPtr := func(v bool) *bool {
+		return &v
+	}
+
+	successCases := []struct {
+		name             string
+		pools            []string
+		labels           []string
+		wantPool         string
+		wantInstanceType string
+		wantSpot         *bool
+	}{
+		{
+			name:     "standalone runlet defaults to first non-arm64 pool",
+			pools:    defaultPools,
+			labels:   []string{"runlet"},
+			wantPool: "runlet-ubuntu-24.04",
+		},
+		{
+			name:     "standalone runlet case-insensitive",
+			pools:    defaultPools,
+			labels:   []string{"RUNLET"},
+			wantPool: "runlet-ubuntu-24.04",
+		},
+		{
+			name:     "runlet with arch=x64",
+			pools:    defaultPools,
+			labels:   []string{"runlet", "arch=x64"},
+			wantPool: "runlet-ubuntu-24.04",
+		},
+		{
+			name:     "runlet with arch=amd64",
+			pools:    defaultPools,
+			labels:   []string{"runlet", "ARCH=AMD64"},
+			wantPool: "runlet-ubuntu-24.04",
+		},
+		{
+			name:     "runlet with arch=x86_64",
+			pools:    defaultPools,
+			labels:   []string{"runlet", "arch=x86_64"},
+			wantPool: "runlet-ubuntu-24.04",
+		},
+		{
+			name:     "runlet with arch=arm64",
+			pools:    defaultPools,
+			labels:   []string{"runlet", "arch=arm64"},
+			wantPool: "runlet-ubuntu-24.04-arm64",
+		},
+		{
+			name:     "runlet with arch=aarch64",
+			pools:    defaultPools,
+			labels:   []string{"runlet", "Arch=AARCH64"},
+			wantPool: "runlet-ubuntu-24.04-arm64",
+		},
+		{
+			name:     "explicit x64 pool with compatible arch=amd64",
+			pools:    defaultPools,
+			labels:   []string{"runlet-ubuntu-24.04", "arch=amd64"},
+			wantPool: "runlet-ubuntu-24.04",
+		},
+		{
+			name:     "explicit arm64 pool with compatible arch=aarch64",
+			pools:    defaultPools,
+			labels:   []string{"runlet-ubuntu-24.04-ARM64", "arch=aarch64"},
+			wantPool: "runlet-ubuntu-24.04-arm64",
+		},
+		{
+			name:             "instance and spot=true parsed and lowercased",
+			pools:            defaultPools,
+			labels:           []string{"runlet", "arch=arm64", "INSTANCE=C7G.XLARGE", "SPOT=TRUE"},
+			wantPool:         "runlet-ubuntu-24.04-arm64",
+			wantInstanceType: "c7g.xlarge",
+			wantSpot:         boolPtr(true),
+		},
+		{
+			name:             "spot=false parsed",
+			pools:            defaultPools,
+			labels:           []string{"runlet-ubuntu-24.04", "instance=m6i.large", "spot=false"},
+			wantPool:         "runlet-ubuntu-24.04",
+			wantInstanceType: "m6i.large",
+			wantSpot:         boolPtr(false),
+		},
+		{
+			name:             "identical repeated arch, instance, and spot are idempotent",
+			pools:            defaultPools,
+			labels:           []string{"runlet", "arch=amd64", "arch=x64", "instance=t3.medium", "INSTANCE=T3.MEDIUM", "spot=true", "spot=1"},
+			wantPool:         "runlet-ubuntu-24.04",
+			wantInstanceType: "t3.medium",
+			wantSpot:         boolPtr(true),
+		},
+		{
+			name:             "explicit pool takes precedence over standalone runlet",
+			pools:            defaultPools,
+			labels:           []string{"runlet", "runlet-ubuntu-24.04-arm64"},
+			wantPool:         "runlet-ubuntu-24.04-arm64",
+		},
+	}
+
+	for _, tc := range successCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, reason, err := ParseWorkflowJob(EventWorkflowJob, "deliv-dyn", makeBody(tc.labels), tc.pools)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if reason != "" || req == nil {
+				t.Fatalf("expected matched request, got req=%+v reason=%q", req, reason)
+			}
+			if req.Pool != tc.wantPool {
+				t.Fatalf("got pool %q, want %q", req.Pool, tc.wantPool)
+			}
+			if req.InstanceType != tc.wantInstanceType {
+				t.Fatalf("got instance type %q, want %q", req.InstanceType, tc.wantInstanceType)
+			}
+			if (req.Spot == nil) != (tc.wantSpot == nil) || (req.Spot != nil && *req.Spot != *tc.wantSpot) {
+				t.Fatalf("got spot %v, want %v", req.Spot, tc.wantSpot)
+			}
+		})
+	}
+
+	skipCases := []struct {
+		name       string
+		pools      []string
+		labels     []string
+		wantReason string
+	}{
+		{
+			name:       "runlet without arch when only arm64 pool configured",
+			pools:      []string{"runlet-ubuntu-24.04-arm64"},
+			labels:     []string{"runlet"},
+			wantReason: "no matching pool label",
+		},
+		{
+			name:       "runlet arch=arm64 when only x64 pool configured",
+			pools:      []string{"runlet-ubuntu-24.04"},
+			labels:     []string{"runlet", "arch=arm64"},
+			wantReason: "no matching pool label",
+		},
+		{
+			name:       "unrelated job with modifier-like labels still ignored",
+			pools:      defaultPools,
+			labels:     []string{"ubuntu-latest", "arch=mips"},
+			wantReason: "no matching pool label",
+		},
+	}
+
+	for _, tc := range skipCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, reason, err := ParseWorkflowJob(EventWorkflowJob, "deliv-skip", makeBody(tc.labels), tc.pools)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if req != nil || reason != tc.wantReason {
+				t.Fatalf("got req=%+v reason=%q, want nil and %q", req, reason, tc.wantReason)
+			}
+		})
+	}
+
+	errorCases := []struct {
+		name    string
+		labels  []string
+		wantErr error
+	}{
+		{
+			name:    "explicit x64 pool mismatched with arch=arm64",
+			labels:  []string{"runlet-ubuntu-24.04", "arch=arm64"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "explicit arm64 pool mismatched with arch=x64",
+			labels:  []string{"runlet-ubuntu-24.04-arm64", "arch=x64"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "unknown arch value",
+			labels:  []string{"runlet", "arch=ppc64le"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "empty arch value",
+			labels:  []string{"runlet", "arch="},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "conflicting arch values",
+			labels:  []string{"runlet", "arch=x64", "arch=arm64"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "malformed instance missing dot",
+			labels:  []string{"runlet", "instance=t4g"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "malformed instance starts with digit",
+			labels:  []string{"runlet", "instance=1t4g.medium"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "malformed instance hyphen after dot",
+			labels:  []string{"runlet", "instance=c7g.x-large"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "conflicting instance values",
+			labels:  []string{"runlet", "instance=t3.small", "instance=t3.medium"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "malformed spot value",
+			labels:  []string{"runlet", "spot=maybe"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "conflicting spot values",
+			labels:  []string{"runlet", "spot=true", "spot=false"},
+			wantErr: ErrInvalidPayload,
+		},
+		{
+			name:    "multiple distinct explicit pools",
+			labels:  []string{"runlet-ubuntu-24.04", "runlet-ubuntu-24.04-arm64"},
+			wantErr: ErrAmbiguousPool,
+		},
+	}
+
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _, err := ParseWorkflowJob(EventWorkflowJob, "deliv-err", makeBody(tc.labels), defaultPools)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("got err %v, want %v", err, tc.wantErr)
 			}
