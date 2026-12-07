@@ -757,6 +757,8 @@ func TestIsARMInstanceType(t *testing.T) {
 	}{
 		{"a1.medium", true},
 		{"t4g.nano", true},
+		{"t9g.small", true},
+		{"t9g.micro", true},
 		{"c6g.large", true},
 		{"c6gd.xlarge", true},
 		{"c6gn.2xlarge", true},
@@ -784,6 +786,9 @@ func TestIsARMInstanceType(t *testing.T) {
 		{"hpc7g.4xlarge", true},
 		{"t3.medium", false},
 		{"t3a.small", false},
+		{"t8i.small", false},
+		{"m7i-flex.large", false},
+		{"c7i-flex.large", false},
 		{"c6i.large", false},
 		{"c7a.large", false},
 		{"m6i.large", false},

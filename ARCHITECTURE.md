@@ -7,9 +7,9 @@ Runlet is an event-driven, zero-idle-cost GitHub Actions self-hosted runner orch
 ```mermaid
 flowchart LR
     GH["GitHub Actions\n(workflow_job: queued / completed)"] -->|HTTPS POST + HMAC-SHA256| APIGW["API Gateway HTTP API\n(Stage Throttling)"]
-    APIGW --> WH["Lambda: webhook\n(Go / ARM64)"]
+    APIGW --> WH["Lambda: webhook\n(Go / ARM64, 512 MB)"]
     WH -->|"Enqueue queued / completed\n(Dedup: job-<id>-<action>)"| SQS["SQS FIFO Queue"]
-    SQS -->|ESM MaxConcurrency=2| PROV["Lambda: provisioner\n(Go / ARM64)"]
+    SQS -->|ESM MaxConcurrency=2| PROV["Lambda: provisioner\n(Go / ARM64, 512 MB)"]
     SQS -->|MaxReceiveCount=10| DLQ["SQS FIFO DLQ + Alarm"]
     PROV -->|1. Verify job still queued| GHAPI["GitHub REST API\n(App JWT -> Installation Token)"]
     PROV -->|2. RunInstances + ClientToken| EC2["Ephemeral EC2 Runner\n(Public Subnet, Outbound-Only SG)"]
@@ -18,8 +18,8 @@ flowchart LR
     PROV -->|"4. PutParameter SecureString\n(tag: owner-userid)"| SSM["SSM Parameter Store\n(/runlet/jit/instance-id)"]
     EC2 -->|"5. Get & Delete own param\n(ABAC: aws:userid)"| SSM
     EC2 -->|"6. ./run.sh --jitconfig -> flush logs -> poweroff"| GHAPI
-    EC2 -->|"7. Ship bootstrap tail"| CW["CloudWatch Logs\n(/runlet/runlet-runners)"]
-    SCHED["EventBridge Scheduler\n(rate 5m)"] --> REAP["Lambda: reaper\n(Go / ARM64)"]
+    EC2 -->|"7. Flush boot & shutdown logs"| CW["CloudWatch Logs\n(/runlet/runlet-runners)"]
+    SCHED["EventBridge Scheduler\n(rate 5m)"] --> REAP["Lambda: reaper\n(Go / ARM64, 256 MB)"]
     REAP -->|Terminate expired EC2| EC2
     REAP -->|"Delete stale /runlet/jit/*"| SSM
 ```
@@ -48,11 +48,11 @@ sequenceDiagram
     PR->>GH: POST .../runners/generate-jitconfig (single-use config)
     PR->>SSM: PutParameter /runlet/jit/<id> (tag owner-userid=<roleId>:<id>)
 
-    EC2->>EC2: runlet-agent.service (or bootstrap fallback): arm TTL timer + poweroff trap
+    EC2->>EC2: runlet-agent.service (DefaultDependencies=no): parallel SquashFS+OverlayFS mount, TTL, growpart
     EC2->>SSM: GetParameter & DeleteParameter (/runlet/jit/<id>)
     EC2->>GH: runuser runner (ImageOS=ubuntu24, RUNNER_TOOL_CACHE) -> ./run.sh --jitconfig
     GH-->>EC2: Execute single job & deregister automatically
-    EC2->>EC2: Flush logs to CloudWatch (/runlet/runlet-runners) -> poweroff -> terminate
+    EC2->>EC2: Native Go CloudWatch Logs flush (/runlet/runlet-runners) -> poweroff -> terminate
 ```
 
 ## Security Boundaries
@@ -74,15 +74,15 @@ sequenceDiagram
 ## Key Engineering Trade-Offs
 
 1. **`RunInstances` vs. `StartInstances` (Warm Pool):** Fresh `RunInstances` guarantees clean-room isolation (no stale workspace or credential leakage across jobs) and **$0.00/mo idle EBS cost**, trading short cold-boot latency on the fast-boot pre-baked Ubuntu 24.04 Minimal AMI (or ~90s on stock Ubuntu 24.04 LTS).
-2. **Fast-Boot Pre-baked Packer AMI + Stock Ubuntu 24.04 LTS Fallback:** `packer/runner.pkr.hcl` builds both `x86_64` (`t3.medium` default) and `arm64` (`c7g.medium` default) 30 GB AMIs on **Ubuntu 24.04 Minimal** (`ubuntu-noble-24.04-*-minimal-*`), baking in `/usr/local/bin/runlet-agent` (built via `make agent`) enabled as `runlet-agent.service` for early boot alongside `actions/runner`, official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, `build-essential`, `python3`, `cloud-guest-utils` (`growpart`), `aws` CLI v2, passwordless `sudo`, `/opt/hostedtoolcache`, and `/etc/environment` (`ImageOS=ubuntu24`, `ImageVersion=24.04`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`). To minimize boot overhead, the AMI disables `cloud-init` (`cloud-init.disabled`), configures direct `systemd-networkd` DHCPv4 (`/etc/netplan/99-runlet-dhcp.yaml`), sets static hostname `runlet-runner`, sets `GRUB_TIMEOUT=0`, purges boot bloat (`snapd`, `unattended-upgrades`, etc.), and enables `docker.socket` for on-demand Docker activation (`docker.service` and `containerd.service` disabled until first use). When `/usr/local/bin/runlet-agent` is present, `scripts/runner-bootstrap.sh` exits immediately (`exit 0`); on vanilla Ubuntu 24.04 LTS, it falls back to a SHA-256-verified install and `configure_runner_env` so the stack deploys immediately without running Packer first.
+2. **Fast-Boot Dual-Arch Packer AMIs + Stock Ubuntu 24.04 LTS Fallback:** `packer/runner.pkr.hcl` builds both `x86_64` (`t3.medium` default) and `arm64` (`c7g.medium` default) 30 GB AMIs on **Ubuntu 24.04 Minimal** (`ubuntu-noble-24.04-*-minimal-*`), baking in `/usr/local/bin/runlet-agent` (built via `make agent`) enabled as `runlet-agent.service` with `DefaultDependencies=no` for early boot alongside official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, `build-essential`, `python3`, `cloud-guest-utils` (`growpart`), `aws` CLI v2, `squashfs-tools`, `lz4`, passwordless `sudo`, `/opt/hostedtoolcache`, and `/etc/environment` (`ImageOS=ubuntu24`, `ImageVersion=24.04`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`). To minimize snapshot I/O and boot latency, `actions/runner` is packed into `/opt/actions-runner.sqfs` (`lz4` SquashFS) and `/opt/actions-runner` is emptied; at boot `runlet-agent` performs parallel pre-hydration, mounts `/opt/actions-runner.sqfs` with an ext4-backed OverlayFS writable layer, and concurrently arms TTL + expands the root volume. The AMI also disables `cloud-init` (`cloud-init.disabled`), configures direct `systemd-networkd` DHCPv4 (`/etc/netplan/99-runlet-dhcp.yaml`), sets static hostname `runlet-runner`, configures `/etc/default/grub.d/99-runlet-fastboot.cfg` (`GRUB_TIMEOUT=0`, `GRUB_RECORDFAIL_TIMEOUT=0`), shrinks initramfs (`MODULES=dep`, `COMPRESS=lz4` with `nvme`, `nvme_core`, `ena`, `ext4` pinned), purges boot bloat (`snapd`, `unattended-upgrades`, `intel-microcode`, `amd64-microcode`, etc.), and enables `docker.socket` for on-demand Docker activation (`docker.service` and `containerd.service` disabled until first use). On the control plane, `webhook` and `provisioner` Lambdas run at `512 MB` (`reaper` at `256 MB`) for higher Go vCPU allocation and lower cold-start/SDK latency. When `/usr/local/bin/runlet-agent` is present, `scripts/runner-bootstrap.sh` exits immediately (`exit 0`); on vanilla Ubuntu 24.04 LTS, it falls back to a SHA-256-verified install and `configure_runner_env` so the stack deploys immediately without running Packer first.
 3. **Drop-In Pools & Dynamic Label Overrides with Cost Guardrail:** Default pools provide 1-line `runs-on: ubuntu-latest` -> `runs-on: runlet-ubuntu-24.04` (`x86_64`) plus `runlet-ubuntu-24.04-arm64` (`arm64`). Workflows can also request dynamic overrides (`runs-on: [runlet, arch=x64, instance=c7i.large, spot=true]`) bounded by `allowed_instance_types` (`RUNLET_ALLOWED_INSTANCE_TYPES`). Launch templates omit static `credit_specification` so ephemeral `t3`/`t4g` instances keep AWS burst credits by default (`t_standard_credits = false`, `RUNLET_T_STANDARD_CREDITS=false`), while opt-in `t_standard_credits = true` applies `CreditSpecification = "standard"` per launch only on burstable `t*` instances without triggering EC2 `InvalidParameterCombination` on `c7i`/`c7g` overrides.
 4. **`generate-jitconfig` vs. Registration Tokens:** Eliminates 60-minute reusable registration tokens and enforces `--ephemeral` behavior and runner labels server-side on GitHub.
 5. **3-Layer Idempotency & Bounded Concurrency:**
    - GitHub enforces a 10s webhook timeout with no auto-retries, so `webhook` immediately validates HMAC-SHA256 and returns `202` after enqueuing to SQS FIFO.
    - Duplicates are prevented via SQS FIFO `MessageDeduplicationId = job-<id>-<action>` (`job-<id>-queued` / `job-<id>-completed`, with `MessageGroupId = job-<id>`), Provisioner's `DescribeInstances` active-job check, and EC2 `ClientToken` per launch attempt.
    - Concurrency is capped via `RUNLET_MAX_CONCURRENT_RUNNERS` with `ChangeMessageVisibility` backoff and `ReportBatchItemFailures`. `provisioner_reserved_concurrency` defaults to `-1` (unreserved) for AWS Free Tier accounts with a 5-concurrency limit and can be set `>= provisioner_esm_max_concurrency` on higher-quota accounts to prevent SQS ESM polling throttles from prematurely driving healthy jobs into the DLQ. With `ESM MaximumConcurrency = 2`, simultaneous burst invocations can overshoot `MAX_CONCURRENT_RUNNERS` by at most 1 instance without needing a DynamoDB lock table.
-6. **4-Layer Termination Guarantee & Bootstrap Log Shipping:**
-   - `trap shutdown_now EXIT INT TERM` deletes `/run/runlet`, flushes the last 200 lines of `/var/log/runlet-bootstrap.log` to CloudWatch Logs (`/runlet/runlet-runners`, stream `<instance-id>`), and invokes `/usr/sbin/poweroff`, paired with Launch Template `instance_initiated_shutdown_behavior = "terminate"`.
+6. **4-Layer Termination Guarantee & Native CloudWatch Log Flushing:**
+   - On fast-boot AMIs, `runlet-agent` uses native Go CloudWatch Logs calls to flush boot and shutdown logs (`/runlet/runlet-runners`, stream `<instance-id>`) before invoking `/usr/sbin/poweroff`; on vanilla stock AMIs, `scripts/runner-bootstrap.sh` (`trap shutdown_now EXIT INT TERM`) deletes `/run/runlet`, flushes the last 200 lines of `/var/log/runlet-bootstrap.log`, and invokes `/usr/sbin/poweroff`. Both pair with Launch Template `instance_initiated_shutdown_behavior = "terminate"`.
    - `webhook` accepts `workflow_job: queued` and `workflow_job: completed` and enqueues both into SQS FIFO with `MessageGroupId = job-<id>` for strict per-job ordering; `provisioner` consumes both and handles `completed` (`terminateCompleted`) by terminating matching active `runlet:managed=true` EC2 instances and best-effort deleting `/runlet/jit/<id>` when a queued or running job is cancelled early.
    - `systemd-run --on-active=${ttl}m /usr/sbin/poweroff` arms an OS-level hard timer at boot.
    - `reaper` Lambda sweeps every 5 minutes via EventBridge Scheduler to terminate any `runlet:managed=true` instance past `runlet:expires-at` or `HardTTL`, and deletes unconsumed `/runlet/jit/*` parameters.

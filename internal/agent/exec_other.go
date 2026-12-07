@@ -26,7 +26,7 @@ func (r *stubRunner) RunRunner(ctx context.Context, jitConfig string, stdout, st
 	return fmt.Errorf("system runner is only supported on linux")
 }
 
-func (r *stubRunner) FlushLogs(region, logGroup, instanceID, logFile string) error {
+func (r *stubRunner) PrepareRunnerFS() error {
 	return nil
 }
 

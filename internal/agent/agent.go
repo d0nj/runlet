@@ -14,6 +14,8 @@ const (
 	defaultPollInterval      = 500 * time.Millisecond
 	defaultPollTimeout       = 30 * time.Second
 	defaultDeleteWaitTimeout = 3 * time.Second
+	defaultLogFlushTimeout   = 4 * time.Second
+	maxTailLogLines          = 200
 	defaultLogFile           = "/var/log/runlet-bootstrap.log"
 )
 
@@ -26,11 +28,15 @@ type SSMClient interface {
 	DeleteParameter(ctx context.Context, name string) error
 }
 
+type LogFlusher interface {
+	PutLog(ctx context.Context, logGroup, streamName, message string) error
+}
+
 type CommandRunner interface {
 	ArmTTL(ttlMinutes int) error
 	GrowRootFS() error
+	PrepareRunnerFS() error
 	RunRunner(ctx context.Context, jitConfig string, stdout, stderr io.Writer) error
-	FlushLogs(region, logGroup, instanceID, logFile string) error
 	Poweroff() error
 	LogBootTiming(w io.Writer)
 }
@@ -39,6 +45,7 @@ type Agent struct {
 	Metadata          MetadataFetcher
 	Runner            CommandRunner
 	NewSSM            func(ctx context.Context, region string) (SSMClient, error)
+	NewLogs           func(ctx context.Context, region string) (LogFlusher, error)
 	PollInterval      time.Duration
 	PollTimeout       time.Duration
 	DeleteWaitTimeout time.Duration
@@ -86,17 +93,30 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	var meta Metadata
 	var cfg UserDataConfig
+	var logsClient LogFlusher
+	var prepWG sync.WaitGroup
 	var deleteWG sync.WaitGroup
 	var bgWG sync.WaitGroup
+	var flushWG sync.WaitGroup
 
 	defer func() {
+		waitGroupTimeout(&prepWG, deleteWaitTimeout)
 		waitGroupTimeout(&deleteWG, deleteWaitTimeout)
 		waitGroupTimeout(&bgWG, deleteWaitTimeout)
+		waitGroupTimeout(&flushWG, deleteWaitTimeout)
 		if a.Runner != nil {
 			a.Runner.LogBootTiming(out)
-			if err := a.Runner.FlushLogs(meta.Region, cfg.RunnerLogGroup, meta.InstanceID, logFile); err != nil {
-				logLine(out, "flush logs failed: %v", err)
+			if logsClient == nil && a.NewLogs != nil && meta.Region != "" {
+				initCtx, cancel := context.WithTimeout(context.Background(), defaultLogFlushTimeout)
+				lc, lcErr := a.NewLogs(initCtx, meta.Region)
+				cancel()
+				if lcErr != nil {
+					logLine(out, "logs client init failed: %v", lcErr)
+				} else {
+					logsClient = lc
+				}
 			}
+			flushLogSnapshot(meta.Region, cfg.RunnerLogGroup, meta.InstanceID, logFile, logsClient, out)
 			if err := a.Runner.Poweroff(); err != nil {
 				logLine(out, "poweroff failed: %v", err)
 			}
@@ -114,6 +134,16 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	logLine(out, "runlet-agent starting at %s (uptime=%s)", start.UTC().Format(time.RFC3339Nano), readProcUptime())
+
+	var prepErr error
+	var prepElapsed time.Duration
+	prepWG.Add(1)
+	go func() {
+		defer prepWG.Done()
+		prepStart := time.Now()
+		prepErr = a.Runner.PrepareRunnerFS()
+		prepElapsed = time.Since(prepStart).Round(time.Millisecond)
+	}()
 
 	var err error
 	metaStart := time.Now()
@@ -155,6 +185,15 @@ func (a *Agent) Run(ctx context.Context) error {
 		return fmt.Errorf("init ssm client: %w", err)
 	}
 
+	if a.NewLogs != nil && meta.Region != "" {
+		lc, lcErr := a.NewLogs(ctx, meta.Region)
+		if lcErr != nil {
+			logLine(out, "logs client init failed: %v", lcErr)
+		} else {
+			logsClient = lc
+		}
+	}
+
 	paramName := strings.TrimRight(cfg.JITParamPrefix, "/") + "/" + meta.InstanceID
 	pollStart := time.Now()
 	jitPayload, err := pollJITParameter(ctx, ssmClient, paramName, pollInterval, pollTimeout)
@@ -173,6 +212,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}()
 
+	prepWG.Wait()
+	if prepErr != nil {
+		logLine(out, "prepare runner fs failed after %s: %v", prepElapsed, prepErr)
+		return prepErr
+	}
+	logLine(out, "runner fs ready in %s", prepElapsed)
+
 	logLine(
 		out,
 		"fetched jit parameter %s in %s (boot_elapsed=%s), starting runner",
@@ -181,6 +227,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		time.Since(start).Round(time.Millisecond),
 	)
 
+	a.Runner.LogBootTiming(out)
+	flushWG.Add(1)
+	go func(region, logGroup, instanceID, path string, client LogFlusher) {
+		defer flushWG.Done()
+		flushLogSnapshot(region, logGroup, instanceID, path, client, out)
+	}(meta.Region, cfg.RunnerLogGroup, meta.InstanceID, logFile, logsClient)
+
 	if err := a.Runner.RunRunner(ctx, jitPayload, out, out); err != nil {
 		logLine(out, "runner exited with error after %s: %v", time.Since(start).Round(time.Millisecond), err)
 		return fmt.Errorf("run runner: %w", err)
@@ -188,6 +241,33 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	logLine(out, "runner completed successfully (total_elapsed=%s)", time.Since(start).Round(time.Millisecond))
 	return nil
+}
+
+func flushLogSnapshot(region, logGroup, instanceID, logFile string, logsClient LogFlusher, out io.Writer) {
+	if logsClient == nil || region == "" || logGroup == "" || instanceID == "" || logFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(logFile)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	tailText := tailLines(string(raw), maxTailLogLines)
+	if strings.TrimSpace(tailText) == "" {
+		return
+	}
+	flushCtx, cancel := context.WithTimeout(context.Background(), defaultLogFlushTimeout)
+	defer cancel()
+	if err := logsClient.PutLog(flushCtx, logGroup, instanceID, tailText); err != nil {
+		logLine(out, "flush logs failed: %v", err)
+	}
+}
+
+func tailLines(content string, maxLines int) string {
+	lines := strings.Split(content, "\n")
+	if len(lines) <= maxLines {
+		return content
+	}
+	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }
 
 func pollJITParameter(ctx context.Context, client SSMClient, paramName string, interval, timeout time.Duration) (string, error) {

@@ -87,7 +87,7 @@ resource "aws_lambda_function" "webhook" {
   handler                        = "bootstrap"
   runtime                        = "provided.al2023"
   architectures                  = ["arm64"]
-  memory_size                    = 256
+  memory_size                    = 512
   timeout                        = 10
   reserved_concurrent_executions = var.webhook_reserved_concurrency
   filename                       = var.webhook_zip_path
@@ -111,7 +111,7 @@ resource "aws_lambda_function" "provisioner" {
   handler                        = "bootstrap"
   runtime                        = "provided.al2023"
   architectures                  = ["arm64"]
-  memory_size                    = 256
+  memory_size                    = 512
   timeout                        = var.provisioner_timeout_seconds
   reserved_concurrent_executions = var.provisioner_reserved_concurrency
   filename                       = var.provisioner_zip_path

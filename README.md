@@ -94,7 +94,7 @@ Requested `instance=<type>` overrides are checked against `allowed_instance_type
 
 Without custom AMIs, `scripts/runner-bootstrap.sh` automatically installs AWS CLI v2, official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, build tools, Python 3, passwordless `sudo`, `/opt/hostedtoolcache`, and SHA-256-verified `actions/runner` on stock Ubuntu 24.04 LTS (~90s boot).
 
-For fast-boot AMIs, `packer/runner.pkr.hcl` starts from **Ubuntu 24.04 Minimal**, bakes in `/usr/local/bin/runlet-agent` as an early-boot systemd unit (`runlet-agent.service`), disables `cloud-init`, configures direct `systemd-networkd` DHCPv4, sets `GRUB_TIMEOUT=0`, purges boot bloat, and enables `docker.socket` for on-demand Docker activation. Build `runlet-agent` first with `make agent`, then build AMIs for both architectures:
+For fast-boot dual-arch AMIs (`x86_64` and `arm64`), `packer/runner.pkr.hcl` starts from **Ubuntu 24.04 Minimal**, packs `actions/runner` into an `lz4` SquashFS archive (`/opt/actions-runner.sqfs`), bakes in `/usr/local/bin/runlet-agent` (`runlet-agent.service` with `DefaultDependencies=no`, parallel pre-hydration, ext4-backed OverlayFS mount, and native Go CloudWatch Logs boot/shutdown flushing), disables `cloud-init`, configures direct `systemd-networkd` DHCPv4, sets `/etc/default/grub.d/99-runlet-fastboot.cfg` (`GRUB_TIMEOUT=0`, `GRUB_RECORDFAIL_TIMEOUT=0`), shrinks initramfs (`MODULES=dep`, `COMPRESS=lz4`), purges boot bloat (`snapd`, `unattended-upgrades`, `intel-microcode`, `amd64-microcode`, etc.), and enables `docker.socket` for on-demand Docker activation. On the control plane, `webhook` and `provisioner` Lambdas run with `512 MB` memory (`reaper` at `256 MB`). Build `runlet-agent` first with `make agent`, then build AMIs for both architectures:
 
 ```bash
 make agent
@@ -108,7 +108,7 @@ You can also pass `-var "agent_binary=/path/to/runlet-agent"` to override the de
 ## 6. Verify End-to-End
 
 1. Trigger `.github/workflows/demo-runlet.yml` via **Actions -> Demo Runlet Ephemeral Runner -> Run workflow**.
-2. Confirm the job runs on `runlet-ubuntu-24.04` (`x86_64`) as `runner` with passwordless `sudo`, `ImageOS=ubuntu24`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, Docker (`docker info` via socket activation, Buildx, Compose), `gh`, `python3`, and no `/run/runlet/jit` file present.
+2. Confirm the matrix runs on both `runlet-ubuntu-24.04` (`x86_64`) and `runlet-ubuntu-24.04-arm64` (`aarch64`) as `runner` with passwordless `sudo`, `ImageOS=ubuntu24`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, Docker (`docker info` via socket activation, Buildx, Compose), `gh`, `python3`, and no `/run/runlet/jit` file present.
 3. Verify in the EC2 console (or via `aws ec2 describe-instances --filters Name=tag:runlet:managed,Values=true`) that the instance transitions to `terminated` immediately after the job completes (or after cancelling a job via `workflow_job: completed` early cleanup).
 4. Inspect runner bootstrap logs in CloudWatch Logs under `/runlet/runlet-runners` (log stream `<instance-id>`).
 

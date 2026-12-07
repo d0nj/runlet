@@ -268,7 +268,7 @@ func isARMPool(pool string, poolInstanceTypes map[string]string) bool {
 func isARMInstanceType(instanceType string) bool {
 	family, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(instanceType)), ".")
 	switch family {
-	case "a1", "t4g", "im4gn", "is4gen", "x2gd", "hpc7g":
+	case "a1", "t4g", "t9g", "im4gn", "is4gen", "x2gd", "hpc7g":
 		return true
 	}
 	if len(family) >= 3 &&

@@ -4,7 +4,7 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,16 +12,22 @@ import (
 	"os/user"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 const (
-	runnerUser          = "runner"
-	runnerDir           = "/opt/actions-runner"
-	runnerScript        = "/opt/actions-runner/run.sh"
-	maxTailLogLines     = 200
-	cloudWatchFlushWait = 10 * time.Second
+	runnerUser           = "runner"
+	runnerDir            = "/opt/actions-runner"
+	runnerScript         = "/opt/actions-runner/run.sh"
+	runnerSquashFS       = "/opt/actions-runner.sqfs"
+	overlayLowerDir      = "/run/runlet-runner/lower"
+	overlayUpperDir      = "/var/lib/runlet-overlay/upper"
+	overlayWorkDir       = "/var/lib/runlet-overlay/work"
+	squashPreReadChunk   = 1 << 20
+	squashPreReadWorkers = 16
 )
 
 type systemRunner struct{}
@@ -124,63 +130,103 @@ func (r *systemRunner) RunRunner(ctx context.Context, jitConfig string, stdout, 
 	return cmd.Run()
 }
 
-type cwLogEvent struct {
-	Timestamp int64  `json:"timestamp"`
-	Message   string `json:"message"`
+func (r *systemRunner) PrepareRunnerFS() error {
+	info, err := os.Stat(runnerSquashFS)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", runnerSquashFS, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 {
+		return fmt.Errorf("invalid squashfs image %s: mode=%s size=%d", runnerSquashFS, info.Mode(), info.Size())
+	}
+
+	if err := preReadFile(runnerSquashFS, info.Size()); err != nil {
+		return err
+	}
+
+	for _, dir := range []string{overlayLowerDir, overlayUpperDir, overlayWorkDir, runnerDir} {
+		if mkErr := os.MkdirAll(dir, 0755); mkErr != nil {
+			return fmt.Errorf("mkdir %s: %w", dir, mkErr)
+		}
+	}
+
+	if out, mountErr := exec.Command("mount", "-t", "squashfs", "-o", "ro,loop", runnerSquashFS, overlayLowerDir).CombinedOutput(); mountErr != nil {
+		return fmt.Errorf("mount squashfs %s: %w: %s", runnerSquashFS, mountErr, strings.TrimSpace(string(out)))
+	}
+
+	overlayOpts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", overlayLowerDir, overlayUpperDir, overlayWorkDir)
+	if out, mountErr := exec.Command("mount", "-t", "overlay", "overlay", "-o", overlayOpts, runnerDir).CombinedOutput(); mountErr != nil {
+		return fmt.Errorf("mount overlay %s: %w: %s", runnerDir, mountErr, strings.TrimSpace(string(out)))
+	}
+
+	if account, lookupErr := user.Lookup(runnerUser); lookupErr == nil {
+		uid, uidErr := strconv.Atoi(account.Uid)
+		gid, gidErr := strconv.Atoi(account.Gid)
+		if uidErr == nil && gidErr == nil {
+			if chownErr := os.Chown(overlayUpperDir, uid, gid); chownErr != nil {
+				return fmt.Errorf("chown %s: %w", overlayUpperDir, chownErr)
+			}
+			if chownErr := os.Chown(runnerDir, uid, gid); chownErr != nil {
+				return fmt.Errorf("chown %s: %w", runnerDir, chownErr)
+			}
+		}
+	}
+
+	return nil
 }
 
-func (r *systemRunner) FlushLogs(region, logGroup, instanceID, logFile string) error {
-	if region == "" || logGroup == "" || instanceID == "" || logFile == "" {
-		return nil
-	}
-	awsPath, err := exec.LookPath("aws")
+func preReadFile(path string, size int64) error {
+	f, err := os.Open(path)
 	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+
+	chunks := (size + squashPreReadChunk - 1) / squashPreReadChunk
+	workers := squashPreReadWorkers
+	if int64(workers) > chunks {
+		workers = int(chunks)
+	}
+	if workers <= 0 {
 		return nil
 	}
-	raw, err := os.ReadFile(logFile)
-	if err != nil || len(raw) == 0 {
-		return nil
+
+	var next atomic.Int64
+	var errMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	wg.Add(workers)
+
+	for range workers {
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, squashPreReadChunk)
+			for {
+				idx := next.Add(1) - 1
+				if idx >= chunks {
+					return
+				}
+				offset := idx * squashPreReadChunk
+				readSize := size - offset
+				if readSize > squashPreReadChunk {
+					readSize = squashPreReadChunk
+				}
+				if _, readErr := f.ReadAt(buf[:readSize], offset); readErr != nil && !errors.Is(readErr, io.EOF) {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("read %s at %d: %w", path, offset, readErr)
+					}
+					errMu.Unlock()
+					return
+				}
+			}
+		}()
 	}
 
-	tailText := tailLines(string(raw), maxTailLogLines)
-	if strings.TrimSpace(tailText) == "" {
-		return nil
-	}
-
-	payload, err := json.Marshal([]cwLogEvent{{
-		Timestamp: time.Now().UnixMilli(),
-		Message:   tailText,
-	}})
-	if err != nil {
-		return fmt.Errorf("marshal cloudwatch log events: %w", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), cloudWatchFlushWait)
-	defer cancel()
-
-	_ = exec.CommandContext(
-		ctx,
-		awsPath,
-		"logs",
-		"create-log-stream",
-		"--region", region,
-		"--log-group-name", logGroup,
-		"--log-stream-name", instanceID,
-	).Run()
-
-	if err := exec.CommandContext(
-		ctx,
-		awsPath,
-		"logs",
-		"put-log-events",
-		"--region", region,
-		"--log-group-name", logGroup,
-		"--log-stream-name", instanceID,
-		"--log-events", string(payload),
-	).Run(); err != nil {
-		return fmt.Errorf("put cloudwatch log events: %w", err)
-	}
-	return nil
+	wg.Wait()
+	return firstErr
 }
 
 func (r *systemRunner) Poweroff() error {
@@ -227,12 +273,4 @@ func splitBlockPartition(source string) (string, string, bool) {
 		return base[:len(base)-1], part, true
 	}
 	return base, part, true
-}
-
-func tailLines(content string, maxLines int) string {
-	lines := strings.Split(content, "\n")
-	if len(lines) <= maxLines {
-		return content
-	}
-	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }

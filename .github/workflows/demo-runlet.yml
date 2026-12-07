@@ -5,13 +5,23 @@ on:
 
 jobs:
   verify-runner:
-    runs-on: runlet-ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pool: runlet-ubuntu-24.04
+            expected_arch: x86_64
+          - pool: runlet-ubuntu-24.04-arm64
+            expected_arch: aarch64
+    runs-on: ${{ matrix.pool }}
     steps:
       - uses: actions/checkout@v4
       - name: Inspect ephemeral runner environment
         run: |
           uname -m
+          test "$(uname -m)" = "${{ matrix.expected_arch }}"
           whoami
+          test "$(whoami)" = "runner"
           sudo -n true
           test "${ImageOS}" = "ubuntu24"
           test "${RUNNER_TOOL_CACHE}" = "/opt/hostedtoolcache"
