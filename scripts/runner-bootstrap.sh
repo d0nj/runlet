@@ -62,14 +62,33 @@ ensure_runner_installed() {
     return 0
   fi
 
+  local dpkg_arch
+  local ubuntu_codename
+  dpkg_arch=$(dpkg --print-architecture)
+  ubuntu_codename=$(awk -F= '/^VERSION_CODENAME=/{print $2}' /etc/os-release | tr -d '"')
+
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y >/dev/null
-  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends ca-certificates curl git tar gzip jq unzip docker.io libicu74 >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends ca-certificates curl gnupg >/dev/null
+
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' "$dpkg_arch" "$ubuntu_codename" >/etc/apt/sources.list.d/docker.list
+
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\n' "$dpkg_arch" >/etc/apt/sources.list.d/github-cli.list
+
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends \
+    ca-certificates curl git tar gzip jq unzip zip rsync zstd gnupg lsb-release openssh-client sudo \
+    build-essential make pkg-config python3 python3-pip python3-venv libicu74 \
+    docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin gh >/dev/null
   systemctl enable --now docker
 
   if ! id -u runner >/dev/null 2>&1; then
     useradd --create-home --shell /bin/bash runner
   fi
-  usermod -aG docker runner
 
   local machine
   local runner_arch
@@ -104,6 +123,18 @@ ensure_runner_installed() {
   chown -R runner:runner "$RUNNER_DIR"
 }
 
+configure_runner_env() {
+  if ! id -u runner >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash runner
+  fi
+  usermod -aG docker runner
+  mkdir -p /etc/sudoers.d
+  printf 'runner ALL=(ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/runner
+  chmod 0440 /etc/sudoers.d/runner
+  mkdir -p /opt/hostedtoolcache
+  chown -R runner:runner /opt/hostedtoolcache
+}
+
 fetch_and_delete_jit_config() {
   local param_name
   local jit_payload=""
@@ -136,6 +167,10 @@ run_ephemeral_job() {
 set -euo pipefail
 jit_cfg=$(< /run/runlet-jit)
 rm -f /run/runlet-jit
+export ImageOS=ubuntu24
+export ImageVersion=24.04
+export RUNNER_TOOL_CACHE=/opt/hostedtoolcache
+export DEBIAN_FRONTEND=noninteractive
 cd /opt/actions-runner
 exec ./run.sh --jitconfig "$jit_cfg"
 EOF
@@ -145,5 +180,6 @@ arm_ttl_timer
 fetch_imds_metadata
 ensure_aws_cli
 ensure_runner_installed
+configure_runner_env
 fetch_and_delete_jit_config
 run_ephemeral_job

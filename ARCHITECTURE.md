@@ -35,20 +35,20 @@ sequenceDiagram
     participant SSM as SSM Parameter Store
 
     GH->>WH: POST /webhook (workflow_job: queued)
-    WH->>WH: Verify X-Hub-Signature-256 & match pool label
+    WH->>WH: Verify X-Hub-Signature-256 & match pool/dynamic label
     WH->>SQS: SendMessage (MessageGroupId & DedupId = job-<id>)
     WH-->>GH: 202 Accepted (<50ms)
 
     SQS->>PR: Deliver job record (BatchSize=1)
     PR->>EC2: DescribeInstances (dedupe + MAX_CONCURRENT_RUNNERS check)
     PR->>GH: GET /repos/{owner}/{repo}/actions/jobs/{id} (confirm queued)
-    PR->>EC2: RunInstances (Launch Template, ClientToken, Spot/AZ fallback)
+    PR->>EC2: RunInstances (Launch Template, dynamic instance/spot override, ClientToken)
     PR->>GH: POST .../runners/generate-jitconfig (single-use config)
     PR->>SSM: PutParameter /runlet/jit/<id> (tag owner-userid=<roleId>:<id>)
 
     EC2->>EC2: Arm systemd-run TTL timer + EXIT poweroff trap
     EC2->>SSM: GetParameter & DeleteParameter (/runlet/jit/<id>)
-    EC2->>GH: runuser runner -> ./run.sh --jitconfig
+    EC2->>GH: runuser runner (ImageOS=ubuntu24, RUNNER_TOOL_CACHE) -> ./run.sh --jitconfig
     GH-->>EC2: Execute single job & deregister automatically
     EC2->>EC2: EXIT trap -> poweroff -> InstanceInitiatedShutdownBehavior=terminate
 ```
@@ -72,17 +72,18 @@ sequenceDiagram
 ## Key Engineering Trade-Offs
 
 1. **`RunInstances` vs. `StartInstances` (Warm Pool):** Fresh `RunInstances` guarantees clean-room isolation (no stale workspace or credential leakage across jobs) and **$0.00/mo idle EBS cost**, trading ~25–35s boot latency on a pre-baked AMI (or ~90s on stock Ubuntu 24.04 LTS).
-2. **Pre-baked Packer AMI + Stock Ubuntu 24.04 LTS Fallback:** `packer/runner.pkr.hcl` bakes `actions/runner`, `docker`, `aws` CLI v2, and `git` for fast startup, while `scripts/runner-bootstrap.sh` falls back to a SHA-256-verified install on vanilla Ubuntu 24.04 LTS so the stack deploys immediately without running Packer first.
-3. **`generate-jitconfig` vs. Registration Tokens:** Eliminates 60-minute reusable registration tokens and enforces `--ephemeral` behavior and runner labels server-side on GitHub.
-4. **3-Layer Idempotency & Bounded Concurrency:**
+2. **Pre-baked Packer AMI + Stock Ubuntu 24.04 LTS Fallback:** `packer/runner.pkr.hcl` builds both `x86_64` (`t3.medium` default) and `arm64` (`c7g.medium` default) 30 GB AMIs with `actions/runner`, official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, `build-essential`, `python3`, `aws` CLI v2, passwordless `sudo`, `/opt/hostedtoolcache`, and `/etc/environment` (`ImageOS=ubuntu24`, `ImageVersion=24.04`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`), while `scripts/runner-bootstrap.sh` falls back to a SHA-256-verified install on vanilla Ubuntu 24.04 LTS and idempotently runs `configure_runner_env` so the stack deploys immediately without running Packer first.
+3. **Drop-In Pools & Dynamic Label Overrides with Cost Guardrail:** Default pools provide 1-line `runs-on: ubuntu-latest` -> `runs-on: runlet-ubuntu-24.04` (`x86_64`) plus `runlet-ubuntu-24.04-arm64` (`arm64`). Workflows can also request dynamic overrides (`runs-on: [runlet, arch=x64, instance=c7i.large, spot=true]`) bounded by `allowed_instance_types` (`RUNLET_ALLOWED_INSTANCE_TYPES`). Launch templates omit static `credit_specification` so the provisioner can apply `CreditSpecification = "standard"` per launch only when launching burstable `t*` instances without triggering EC2 `InvalidParameterCombination` on `c7i`/`c7g` overrides.
+4. **`generate-jitconfig` vs. Registration Tokens:** Eliminates 60-minute reusable registration tokens and enforces `--ephemeral` behavior and runner labels server-side on GitHub.
+5. **3-Layer Idempotency & Bounded Concurrency:**
    - GitHub enforces a 10s webhook timeout with no auto-retries, so `webhook` immediately validates HMAC-SHA256 and returns `202` after enqueuing to SQS FIFO.
    - Duplicates are prevented via SQS FIFO `MessageDeduplicationId = job-<id>`, Provisioner's `DescribeInstances` active-job check, and EC2 `ClientToken` per launch attempt.
    - Concurrency is capped via `RUNLET_MAX_CONCURRENT_RUNNERS` with `ChangeMessageVisibility` backoff and `ReportBatchItemFailures`. `provisioner_reserved_concurrency` defaults to `-1` (unreserved) for AWS Free Tier accounts with a 5-concurrency limit and can be set `>= provisioner_esm_max_concurrency` on higher-quota accounts to prevent SQS ESM polling throttles from prematurely driving healthy jobs into the DLQ. With `ESM MaximumConcurrency = 2`, simultaneous burst invocations can overshoot `MAX_CONCURRENT_RUNNERS` by at most 1 instance without needing a DynamoDB lock table.
-5. **3-Layer Termination Guarantee:**
+6. **3-Layer Termination Guarantee:**
    - `trap shutdown_now EXIT INT TERM` invokes `/usr/sbin/poweroff`, paired with Launch Template `instance_initiated_shutdown_behavior = "terminate"`.
    - `systemd-run --on-active=${ttl}m /usr/sbin/poweroff` arms an OS-level hard timer at boot.
    - `reaper` Lambda sweeps every 5 minutes via EventBridge Scheduler to terminate any `runlet:managed=true` instance past `runlet:expires-at` or `HardTTL`, and deletes unconsumed `/runlet/jit/*` parameters.
-6. **Public Subnets vs. NAT Gateway:** GitHub Actions control planes require IPv4 connectivity. Launching ephemeral runners in public subnets with outbound-only security groups avoids a ~$32.40/mo idle NAT Gateway while charging ~$0.0008 per 10-minute job for an ephemeral IPv4 address.
+7. **Public Subnets vs. NAT Gateway:** GitHub Actions control planes require IPv4 connectivity. Launching ephemeral runners in public subnets with outbound-only security groups avoids a ~$32.40/mo idle NAT Gateway while charging ~$0.0008 per 10-minute job for an ephemeral IPv4 address.
 
 ## Idle & Runtime Cost Breakdown (`us-east-1` estimates)
 
@@ -90,5 +91,5 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | API Gateway HTTP API, 3 Lambdas, SQS FIFO, EventBridge Scheduler | $0.00 (Free Tier / pay-per-request) | < $0.0001 |
 | SSM Parameter Store Standard (`create_kms_key = false`) | $0.00 | $0.00 |
-| EC2 `c7g.medium` + 20 GB `gp3` + Ephemeral Public IPv4 | $0.00 | ~$0.007 |
-| Optional Pre-baked Packer AMI Snapshot (16 GB) | ~$0.80 (optional) | — |
+| EC2 `c7g.medium` + 30 GB `gp3` + Ephemeral Public IPv4 | $0.00 | ~$0.007 |
+| Optional Pre-baked Packer AMI Snapshot (30 GB) | ~$1.50 per arch (optional) | — |

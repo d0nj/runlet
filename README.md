@@ -2,7 +2,7 @@
 
 **Runlet** is an open-source, event-driven self-hosted GitHub Actions runner orchestrator on AWS built in **Go** (`provided.al2023`, ARM64) and **Terraform**.
 
-When a GitHub Actions workflow job queues with a matching runner label (such as `runlet-arm64`), Runlet wakes up via webhook, authenticates as a GitHub App, mints a single-use Just-in-Time (`generate-jitconfig`) configuration, provisions an ephemeral EC2 instance, runs the single job, and terminates the instance immediately upon exit—with **$0 idle compute cost**.
+When a GitHub Actions workflow job queues with a matching runner label (such as `runlet-ubuntu-24.04`, `runlet-ubuntu-24.04-arm64`, or dynamic `[runlet, ...]`), Runlet wakes up via webhook, authenticates as a GitHub App, mints a single-use Just-in-Time (`generate-jitconfig`) configuration, provisions an ephemeral EC2 instance, runs the single job, and terminates the instance immediately upon exit—with **$0 idle compute cost**.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for sequence diagrams, IAM boundaries, and engineering trade-offs.
 
@@ -55,28 +55,60 @@ terraform init
 terraform apply
 ```
 
-> **Note:** On AWS Free Tier accounts where `c7g.medium` is restricted, you can use `t4g.small` in `terraform.tfvars` (automatically configured with `cpu_credits = "standard"`).
+> **Note:** On AWS Free Tier accounts where `c7g.medium` is restricted, you can override `pools["runlet-ubuntu-24.04-arm64"].instance_type` to `t4g.small` in `terraform.tfvars` (the provisioner automatically applies `CreditSpecification = "standard"` per launch for `t*` instances).
 
 Copy the `webhook_url` output from Terraform into your GitHub App's **Webhook URL** setting.
 
-## 4. Optional: Bake a Fast-Boot AMI with Packer
+## 4. Drop-In Usage & Dynamic Runner Labels
 
-Without a custom AMI, `scripts/runner-bootstrap.sh` automatically installs AWS CLI v2, `docker`, `git`, and SHA-256-verified `actions/runner` on stock Ubuntu 24.04 LTS (~90s boot). To cut startup latency to ~25–35s:
+Runlet ships two default Ubuntu 24.04 LTS pools with GitHub-hosted drop-in compatibility (`ImageOS=ubuntu24`, `ImageVersion=24.04`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, passwordless `sudo`, official Docker CE + Buildx + Compose, `gh`, `build-essential`, `python3`, and 30 GB `gp3` root volumes):
+
+| Pool Label | Architecture | Default Instance Type | Usage |
+| :--- | :--- | :--- | :--- |
+| `runlet-ubuntu-24.04` | `x86_64` | `t3.medium` | 1-line drop-in replacement for `runs-on: ubuntu-latest` |
+| `runlet-ubuntu-24.04-arm64` | `arm64` | `c7g.medium` | ARM64 Graviton builds |
+
+### 1-Line Drop-In Migration
+
+Replace `runs-on: ubuntu-latest` with `runs-on: runlet-ubuntu-24.04`:
+
+```yaml
+jobs:
+  build:
+    runs-on: runlet-ubuntu-24.04
+```
+
+### Dynamic Labels & Cost Guardrail (`allowed_instance_types`)
+
+To override architecture, instance type, or Spot capacity per job without creating extra pools, pass key-value labels alongside `runlet`:
+
+```yaml
+jobs:
+  heavy-build:
+    runs-on: [runlet, arch=x64, instance=c7i.large, spot=true]
+```
+
+Requested `instance=<type>` overrides are checked against `allowed_instance_types` (configured in `infra/envs/prod/variables.tf` / `terraform.tfvars` and passed to the provisioner via `RUNLET_ALLOWED_INSTANCE_TYPES`) as a cost guardrail so workflows cannot launch arbitrary expensive instance families.
+
+## 5. Optional: Bake Fast-Boot AMIs with Packer
+
+Without custom AMIs, `scripts/runner-bootstrap.sh` automatically installs AWS CLI v2, official Docker CE (`docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin`), `gh`, build tools, Python 3, passwordless `sudo`, `/opt/hostedtoolcache`, and SHA-256-verified `actions/runner` on stock Ubuntu 24.04 LTS (~90s boot). To cut startup latency to ~25–35s, build AMIs for both architectures:
 
 ```bash
 packer init packer/runner.pkr.hcl
-packer build -var "aws_region=us-east-1" packer/runner.pkr.hcl
+packer build -var "arch=x86_64" -var "aws_region=us-east-1" packer/runner.pkr.hcl
+packer build -var "arch=arm64" -var "aws_region=us-east-1" packer/runner.pkr.hcl
 ```
 
-Set the resulting AMI ID in `pools["runlet-arm64"].ami_id` inside `infra/envs/prod/terraform.tfvars` and re-run `terraform apply`.
+Set the resulting AMI IDs in `pools["runlet-ubuntu-24.04"].ami_id` and `pools["runlet-ubuntu-24.04-arm64"].ami_id` inside `infra/envs/prod/terraform.tfvars` and re-run `terraform apply`.
 
-## 5. Verify End-to-End
+## 6. Verify End-to-End
 
 1. Trigger `.github/workflows/demo-runlet.yml` via **Actions -> Demo Runlet Ephemeral Runner -> Run workflow**.
-2. Confirm the job executes on `aarch64` as `runner` with no `/run/runlet-jit` file present.
+2. Confirm the job runs on `runlet-ubuntu-24.04` (`x86_64`) as `runner` with passwordless `sudo`, `ImageOS=ubuntu24`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, Docker Buildx/Compose, `gh`, `python3`, and no `/run/runlet-jit` file present.
 3. Verify in the EC2 console (or via `aws ec2 describe-instances --filters Name=tag:runlet:managed,Values=true`) that the instance transitions to `terminated` immediately after the job completes.
 
-## 6. Teardown
+## 7. Teardown
 
 ```bash
 cd infra/envs/prod

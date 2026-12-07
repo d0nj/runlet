@@ -132,16 +132,38 @@ variable "pools" {
     instance_type  = string
     arch           = string
     ami_id         = optional(string, "")
-    root_volume_gb = optional(number, 20)
+    root_volume_gb = optional(number, 30)
   }))
 
   default = {
-    "runlet-arm64" = {
+    "runlet-ubuntu-24.04" = {
+      instance_type  = "t3.medium"
+      arch           = "x86_64"
+      root_volume_gb = 30
+    }
+    "runlet-ubuntu-24.04-arm64" = {
       instance_type  = "c7g.medium"
       arch           = "arm64"
-      root_volume_gb = 20
+      root_volume_gb = 30
     }
   }
+}
+
+variable "allowed_instance_types" {
+  type = list(string)
+  default = [
+    "t3.small",
+    "t3.medium",
+    "t3.large",
+    "c7i.large",
+    "c7i.xlarge",
+    "t4g.small",
+    "t4g.medium",
+    "t4g.large",
+    "c7g.medium",
+    "c7g.large",
+    "c7g.xlarge",
+  ]
 }
 
 variable "tags" {

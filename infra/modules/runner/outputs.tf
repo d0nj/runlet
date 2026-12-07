@@ -2,6 +2,10 @@ output "pool_template_ids" {
   value = { for k, lt in aws_launch_template.pool : k => lt.id }
 }
 
+output "pool_instance_types" {
+  value = { for k, p in var.pools : k => p.instance_type }
+}
+
 output "launch_template_arns" {
   value = [for lt in aws_launch_template.pool : lt.arn]
 }

@@ -49,6 +49,8 @@ module "control_plane" {
   runner_role_unique_id            = module.runner.runner_role_unique_id
   runner_security_group_id         = module.network.runner_security_group_id
   pool_template_ids                = module.runner.pool_template_ids
+  pool_instance_types              = module.runner.pool_instance_types
+  allowed_instance_types           = var.allowed_instance_types
   launch_template_arns             = module.runner.launch_template_arns
   subnet_ids                       = module.network.subnet_ids
   max_concurrent_runners           = var.max_concurrent_runners

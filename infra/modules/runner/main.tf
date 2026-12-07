@@ -109,13 +109,6 @@ resource "aws_launch_template" "pool" {
     http_put_response_hop_limit = var.imdsv2_hop_limit
   }
 
-  dynamic "credit_specification" {
-    for_each = startswith(each.value.instance_type, "t") ? [1] : []
-    content {
-      cpu_credits = "standard"
-    }
-  }
-
   block_device_mappings {
     device_name = "/dev/sda1"
     ebs {

@@ -3,7 +3,11 @@ locals {
   pool_templates_csv = join(",", [
     for k, v in var.pool_template_ids : "${k}=${v}"
   ])
-  subnet_ids_csv = join(",", var.subnet_ids)
+  pool_instance_types_csv = join(",", [
+    for k, v in var.pool_instance_types : "${k}=${v}"
+  ])
+  allowed_instance_types_csv = join(",", var.allowed_instance_types)
+  subnet_ids_csv             = join(",", var.subnet_ids)
 }
 
 resource "aws_sqs_queue" "dlq" {
@@ -122,6 +126,8 @@ resource "aws_lambda_function" "provisioner" {
       RUNLET_RUNNER_GROUP_ID          = tostring(var.runner_group_id)
       RUNLET_RUNNER_ROLE_UNIQUE_ID    = var.runner_role_unique_id
       RUNLET_POOL_TEMPLATES           = local.pool_templates_csv
+      RUNLET_POOL_INSTANCE_TYPES      = local.pool_instance_types_csv
+      RUNLET_ALLOWED_INSTANCE_TYPES   = local.allowed_instance_types_csv
       RUNLET_SUBNET_IDS               = local.subnet_ids_csv
       RUNLET_MAX_CONCURRENT_RUNNERS   = tostring(var.max_concurrent_runners)
       RUNLET_RUNNER_TTL_MINUTES       = tostring(var.runner_ttl_minutes)

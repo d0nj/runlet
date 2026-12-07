@@ -57,6 +57,16 @@ variable "pool_template_ids" {
   type = map(string)
 }
 
+variable "pool_instance_types" {
+  type    = map(string)
+  default = {}
+}
+
+variable "allowed_instance_types" {
+  type    = list(string)
+  default = []
+}
+
 variable "launch_template_arns" {
   type = list(string)
 }

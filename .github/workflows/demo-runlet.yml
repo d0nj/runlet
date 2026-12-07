@@ -5,12 +5,18 @@ on:
 
 jobs:
   verify-runner:
-    runs-on: [self-hosted, runlet-arm64]
+    runs-on: runlet-ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Inspect ephemeral runner environment
         run: |
           uname -m
           whoami
+          sudo -n true
+          test "${ImageOS}" = "ubuntu24"
+          test "${RUNNER_TOOL_CACHE}" = "/opt/hostedtoolcache"
+          docker buildx version
+          docker compose version
+          gh --version
+          python3 --version
           test ! -e /run/runlet-jit
-          go version || true
