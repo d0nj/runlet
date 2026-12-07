@@ -156,8 +156,10 @@ fetch_and_delete_jit_config() {
   fi
 
   install -d -m 0700 -o runner -g runner "$JIT_DIR"
-  umask 0177
-  printf '%s' "$jit_payload" >"$JIT_FILE"
+  (
+    umask 0177
+    printf '%s' "$jit_payload" >"$JIT_FILE"
+  )
   chown runner:runner "$JIT_FILE"
   chmod 0600 "$JIT_FILE"
 
@@ -167,6 +169,7 @@ fetch_and_delete_jit_config() {
 run_ephemeral_job() {
   runuser -u runner -- /bin/bash -s <<'EOF'
 set -euo pipefail
+umask 0022
 export HOME=/home/runner
 export USER=runner
 export LOGNAME=runner
