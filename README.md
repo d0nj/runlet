@@ -105,7 +105,7 @@ Set the resulting AMI IDs in `pools["runlet-ubuntu-24.04"].ami_id` and `pools["r
 ## 6. Verify End-to-End
 
 1. Trigger `.github/workflows/demo-runlet.yml` via **Actions -> Demo Runlet Ephemeral Runner -> Run workflow**.
-2. Confirm the job runs on `runlet-ubuntu-24.04` (`x86_64`) as `runner` with passwordless `sudo`, `ImageOS=ubuntu24`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, Docker Buildx/Compose, `gh`, `python3`, and no `/run/runlet-jit` file present.
+2. Confirm the job runs on `runlet-ubuntu-24.04` (`x86_64`) as `runner` with passwordless `sudo`, `ImageOS=ubuntu24`, `RUNNER_TOOL_CACHE=/opt/hostedtoolcache`, Docker Buildx/Compose, `gh`, `python3`, and no `/run/runlet/jit` file present.
 3. Verify in the EC2 console (or via `aws ec2 describe-instances --filters Name=tag:runlet:managed,Values=true`) that the instance transitions to `terminated` immediately after the job completes.
 
 ## 7. Teardown

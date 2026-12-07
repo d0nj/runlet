@@ -65,7 +65,7 @@ sequenceDiagram
 | **Runner EC2 Instance Profile** | `ssm:GetParameter`, `ssm:DeleteParameter` | Scoped to `${jit_param_prefix}/*` **and** ABAC condition `aws:ResourceTag/runlet:owner-userid == "${aws:userid}"`. **Zero `ec2:*` permissions**—runners cannot read sibling tokens or terminate other instances. |
 
 ### Secret Hygiene & Network Hardening
-- **No secrets in EC2 User Data:** `generate-jitconfig` payloads never touch EC2 `UserData` (which is exposed via IMDS and CloudTrail). Instead, the JIT config is written to an instance-locked SSM `SecureString` parameter, read once as `root`, written to `0600 /run/runlet-jit`, and deleted from both SSM and `/run` before starting the job as the unprivileged `runner` user.
+- **No secrets in EC2 User Data:** `generate-jitconfig` payloads never touch EC2 `UserData` (which is exposed via IMDS and CloudTrail). Instead, the JIT config is written to an instance-locked SSM `SecureString` parameter, read once as `root`, written to `0600 /run/runlet/jit` inside a `0700` `runner`-owned `/run/runlet` directory, and deleted from both SSM and `/run/runlet` before starting the job as the unprivileged `runner` user.
 - **IMDSv2 Strict Mode:** Launch templates enforce `http_tokens = "required"` and `http_put_response_hop_limit = 1`, preventing bridge-networked Docker job containers from obtaining host IAM credentials.
 - **Outbound-Only Networking:** The runner security group defines zero ingress rules.
 

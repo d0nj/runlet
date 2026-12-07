@@ -19,4 +19,4 @@ jobs:
           docker compose version
           gh --version
           python3 --version
-          test ! -e /run/runlet-jit
+          test ! -e /run/runlet/jit

@@ -9,13 +9,14 @@ RUNNER_VERSION="${runner_version}"
 RUNNER_SHA256_ARM64="${runner_sha256_arm64}"
 RUNNER_SHA256_X64="${runner_sha256_x64}"
 
-JIT_FILE="/run/runlet-jit"
+JIT_DIR="/run/runlet"
+JIT_FILE="/run/runlet/jit"
 RUNNER_DIR="/opt/actions-runner"
 INSTANCE_ID=""
 REGION=""
 
 shutdown_now() {
-  rm -f "$JIT_FILE"
+  rm -rf "$JIT_DIR"
   /usr/sbin/poweroff || shutdown -h now || true
 }
 
@@ -154,6 +155,7 @@ fetch_and_delete_jit_config() {
     return 1
   fi
 
+  install -d -m 0700 -o runner -g runner "$JIT_DIR"
   umask 0177
   printf '%s' "$jit_payload" >"$JIT_FILE"
   chown runner:runner "$JIT_FILE"
@@ -165,8 +167,11 @@ fetch_and_delete_jit_config() {
 run_ephemeral_job() {
   runuser -u runner -- /bin/bash -s <<'EOF'
 set -euo pipefail
-jit_cfg=$(< /run/runlet-jit)
-rm -f /run/runlet-jit
+export HOME=/home/runner
+export USER=runner
+export LOGNAME=runner
+jit_cfg=$(< /run/runlet/jit)
+rm -f /run/runlet/jit
 export ImageOS=ubuntu24
 export ImageVersion=24.04
 export RUNNER_TOOL_CACHE=/opt/hostedtoolcache
